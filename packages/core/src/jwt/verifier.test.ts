@@ -4,6 +4,7 @@ import { JwtVerifier, parseRolesClaim } from './verifier.js'
 const jose = vi.hoisted(() => ({
   jwks: Symbol('jwks'),
   createRemoteJWKSet: vi.fn(),
+  decodeJwt: vi.fn(),
   jwtVerify: vi.fn(),
 }))
 
@@ -12,6 +13,7 @@ vi.mock('jose', async (importOriginal) => {
   return {
     ...actual,
     createRemoteJWKSet: jose.createRemoteJWKSet,
+    decodeJwt: jose.decodeJwt,
     jwtVerify: jose.jwtVerify,
   }
 })
@@ -37,6 +39,7 @@ describe('JwtVerifier', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     jose.createRemoteJWKSet.mockReturnValue(jose.jwks)
+    jose.decodeJwt.mockReturnValue({ sub: 'user-1' })
     jose.jwtVerify.mockResolvedValue({
       payload: {
         sub: 'user-1',
@@ -64,6 +67,8 @@ describe('JwtVerifier', () => {
     expect(jose.jwtVerify).toHaveBeenCalledWith('token', jose.jwks, {
       issuer: 'https://auth.example.com',
       audience: 'api://socratiq',
+      algorithms: ['ES256', 'RS256'],
+      clockTolerance: 0,
     })
     expect(payload.app_id).toBe('app-uuid')
     expect(payload.azp).toBe('web-client')

@@ -1,0 +1,1 @@
+{"version":1,"issuerAlgorithm":"ES256","lifetimeSeconds":300,"clockSkewSeconds":30,"allowedScope":"orders:read","deniedScope":"orders:write","machineUse":"machine","grantType":"client_credentials","forbiddenClaims":["sid","roles","permissions","org_id","workspace_id","refresh_token","id_token"]}

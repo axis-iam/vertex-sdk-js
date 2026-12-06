@@ -28,7 +28,9 @@ export type {
   WebAuthLogoutResult,
 } from './web-auth/web-auth-client.js'
 
-export { JwtVerifier, parseRolesClaim } from './jwt/verifier.js'
+export { JwtVerifier, parseRolesClaim, AuthenticationDependencyError } from './jwt/verifier.js'
+export { ClientCredentialsTokenClient, MachineTokenError, isMachineToken, machineFromVerifiedJwt, hasMachineScope } from './jwt/machine.js'
+export type { MachinePrincipal, MachineAccessToken } from './jwt/machine.js'
 export type { IamJwtPayload } from './jwt/verifier.js'
 
 export type { PermissionDefinition, PermissionKey } from './authz/permission.js'

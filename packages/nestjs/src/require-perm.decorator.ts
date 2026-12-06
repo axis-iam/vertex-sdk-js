@@ -15,6 +15,12 @@ import { REQUIRE_PERM_METADATA, IS_PUBLIC_METADATA } from './constants.js'
 export const RequirePerm = (perm: PermissionKey) =>
   SetMetadata(REQUIRE_PERM_METADATA, perm)
 
+export const REQUIRE_MACHINE_SCOPE_METADATA = 'iam:machine_scope'
+export const RequireMachineScope = (scope: string) => {
+  if (!/^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$/.test(scope)) throw new TypeError('Exact machine scope is required')
+  return SetMetadata(REQUIRE_MACHINE_SCOPE_METADATA, scope)
+}
+
 /**
  * Mark a route as public (skip authentication).
  */

@@ -10,6 +10,7 @@ export interface IamSdkConfig {
   resourceAudience: string
   /** JWKS cache duration in ms (default: 3600000 = 1 hour) */
   jwksRefreshMs?: number
+  allowMachineTokens?: boolean
   /** Permission cache TTL in ms (default: 300000 = 5 min) */
   permissionCacheTtlMs?: number
   /** Permission cache max entries (default: 10000) */

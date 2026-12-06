@@ -3,10 +3,11 @@ import { RequirePermGuard } from './require-perm.guard.js'
 import { ForbiddenException, UnauthorizedException } from '@nestjs/common'
 import { Reflector } from '@nestjs/core'
 import { permKey } from '@axis-iam/vertex'
+import { REQUIRE_PERM_METADATA } from './constants.js'
 
 function createMockContext(user: unknown, metadata: unknown = undefined) {
   const reflector = new Reflector()
-  vi.spyOn(reflector, 'get').mockReturnValue(metadata)
+  vi.spyOn(reflector, 'get').mockImplementation((key: string) => key === REQUIRE_PERM_METADATA ? metadata : undefined)
 
   const guard = new RequirePermGuard(reflector)
   const ctx = {

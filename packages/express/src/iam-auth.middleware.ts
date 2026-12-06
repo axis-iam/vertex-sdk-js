@@ -4,6 +4,9 @@ import {
   IamClient,
   HttpPermissionResolver,
   parseRolesClaim,
+  isMachineToken,
+  machineFromVerifiedJwt,
+  AuthenticationDependencyError,
   type IamSdkConfig,
 } from '@axis-iam/vertex/server'
 
@@ -27,6 +30,8 @@ export function iamAuth(config: IamSdkConfig): RequestHandler {
   const resolver = new HttpPermissionResolver(client, config)
 
   return async (req: Request, res: Response, next: NextFunction) => {
+    delete req.user
+    delete req.machine
     try {
       const token = extractBearer(req)
       if (!token) {
@@ -35,6 +40,11 @@ export function iamAuth(config: IamSdkConfig): RequestHandler {
       }
 
       const payload = await verifier.verify(token)
+      if (isMachineToken(payload)) {
+        req.machine = machineFromVerifiedJwt(payload)
+        next()
+        return
+      }
       const appId = payload.app_id?.trim()
       if (!appId) {
         res.status(401).json({ error: 'Missing app_id claim' })
@@ -53,9 +63,10 @@ export function iamAuth(config: IamSdkConfig): RequestHandler {
         }
       }
 
-      ;(req as any).user = { ...payload, permissions: [...perms] }
+      req.user = { ...payload, permissions: [...perms] }
       next()
-    } catch {
+    } catch (error) {
+      if (error instanceof AuthenticationDependencyError) { res.status(503).json({ error: 'Authentication service unavailable' }); return }
       res.status(401).json({ error: 'Invalid or expired token' })
     }
   }

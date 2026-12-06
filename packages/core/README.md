@@ -322,3 +322,29 @@ new session. Adapters may use this signal for a non-sensitive, owner-bound read 
 to retain old-session credentials, proofs or mutation authority.
 
 `exchange({ reconcileCompletion: true })` opts into one automatic reconciliation of an uncertain `/complete` with the same body and original key. It never replays password/OTP/MFA, sends a challenge, or retries a sent `/token` exchange. The default low-level exchange remains explicitly controlled. React uses this bounded option. `AuthenticationTransaction.isProviderCallback(binding, url)` inspects an exact pending CUSTOM return without consuming it; an `error=access_denied&state=...` return is validated, consumed and surfaced as `AUTH_PROVIDER_DENIED`, without token I/O.
+## Application resource machine JWTs
+
+Create an `APPLICATION_RESOURCE` M2M client in the target Application and explicitly grant existing Permission
+keys. The machine has independent grants; user roles and permission-manifest updates do not grant it access.
+Keep its secret on a trusted server. Opaque access tokens are not supported by this integration.
+
+```ts
+import { ClientCredentialsTokenClient } from '@axis-iam/vertex/server'
+
+const caller = new ClientCredentialsTokenClient({
+  issuer: process.env.IAM_ISSUER!,
+  clientId: process.env.IAM_CLIENT_ID!,
+  clientSecret: process.env.IAM_CLIENT_SECRET!,
+  scopes: ['orders:read'],
+})
+const token = await caller.requestToken()
+```
+
+Send `token.accessToken` only as a Bearer credential to the intended resource; never log it. Every token request
+requires distinct, nonempty exact scopes from this client's current grants. There is no refresh token or target override.
+The resource configures its trusted issuer and resource audience separately from incoming claims and opts in with
+`allowMachineTokens: true`. ES256 machine JWTs require a 300 second lifetime and use 30 seconds of clock skew.
+Express exposes `req.machine` and `requireMachineScope('orders:read')`; Nest exposes `CurrentMachine` and
+`RequireMachineScope('orders:read')`. Existing user-only accessors and permission guards reject machines unless
+explicitly enabled. Machine authorization uses verified exact scopes and makes no user-role resolution request.
+Missing/invalid tokens return 401, missing scopes or user-only routes return 403, and unavailable trusted keys return 503.

@@ -1,6 +1,11 @@
-import { createRemoteJWKSet, jwtVerify } from 'jose'
+import { createRemoteJWKSet, decodeJwt, jwtVerify } from 'jose'
 import type { JWTPayload, JWTVerifyResult } from 'jose'
 import type { IamSdkConfig } from '../config.js'
+import { isMachineToken, machineFromVerifiedJwt, trustedIssuer } from './machine.js'
+
+export class AuthenticationDependencyError extends Error {
+  constructor() { super('Authentication service unavailable'); this.name = 'AuthenticationDependencyError' }
+}
 
 export type { JWTPayload }
 
@@ -34,7 +39,9 @@ export function parseRolesClaim(value: unknown): string[] {
 export class JwtVerifier {
   private jwks: ReturnType<typeof createRemoteJWKSet>
 
-  constructor(private config: Pick<IamSdkConfig, 'endpoint' | 'resourceAudience' | 'jwksRefreshMs'>) {
+  constructor(private config: Pick<IamSdkConfig, 'endpoint' | 'resourceAudience' | 'jwksRefreshMs' | 'allowMachineTokens'>) {
+    trustedIssuer(config.endpoint)
+    if (!config.resourceAudience.trim()) throw new TypeError('Resource audience is required')
     this.jwks = createRemoteJWKSet(
       new URL(`${config.endpoint}/oauth2/jwks`),
       { cacheMaxAge: config.jwksRefreshMs ?? 3_600_000 },
@@ -43,10 +50,25 @@ export class JwtVerifier {
 
   /** Verify a JWT and return decoded payload */
   async verify(token: string): Promise<IamJwtPayload> {
-    const result: JWTVerifyResult = await jwtVerify(token, this.jwks, {
-      issuer: this.config.endpoint,
-      audience: this.config.resourceAudience,
-    })
-    return result.payload as IamJwtPayload
+    let result: JWTVerifyResult
+    try {
+      const machine = isMachineToken(decodeJwt(token))
+      result = await jwtVerify(token, this.jwks, {
+        issuer: this.config.endpoint, audience: this.config.resourceAudience,
+        algorithms: ['ES256', 'RS256'], clockTolerance: machine ? 30 : 0,
+      })
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && typeof error.code === 'string'
+        && ['ERR_JWKS_TIMEOUT', 'ERR_JWKS_INVALID', 'ERR_JOSE_GENERIC', 'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT'].includes(error.code)) {
+        throw new AuthenticationDependencyError()
+      }
+      throw error
+    }
+    if (isMachineToken(result.payload)) {
+      if (!this.config.allowMachineTokens || result.protectedHeader.alg !== 'ES256') throw new TypeError('Machine tokens are not enabled')
+      machineFromVerifiedJwt(result.payload)
+    }
+    if (typeof result.payload.sub !== 'string' || !result.payload.sub.trim()) throw new TypeError('Missing subject')
+    return { ...result.payload, sub: result.payload.sub }
   }
 }

@@ -1,4 +1,4 @@
-import { createParamDecorator, type ExecutionContext } from '@nestjs/common'
+import { createParamDecorator, ForbiddenException, UnauthorizedException, type ExecutionContext } from '@nestjs/common'
 
 /**
  * Extract the authenticated user from the request.
@@ -13,6 +13,17 @@ import { createParamDecorator, type ExecutionContext } from '@nestjs/common'
  */
 export const CurrentUser = createParamDecorator(
   (_data: unknown, ctx: ExecutionContext) => {
-    return ctx.switchToHttp().getRequest().user
+    const request = ctx.switchToHttp().getRequest()
+    if (request.machine) throw new ForbiddenException('User identity required')
+    return request.user
   },
 )
+
+export const CurrentMachine = createParamDecorator((_data: unknown, ctx: ExecutionContext) => {
+  const request = ctx.switchToHttp().getRequest()
+  if (!request.machine) {
+    if (request.user) throw new ForbiddenException('Machine identity required')
+    throw new UnauthorizedException()
+  }
+  return request.machine
+})

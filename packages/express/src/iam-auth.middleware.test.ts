@@ -14,7 +14,8 @@ const sdk = vi.hoisted(() => ({
   },
 }))
 
-vi.mock('@axis-iam/vertex/server', () => ({
+vi.mock('@axis-iam/vertex/server', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@axis-iam/vertex/server')>(),
   JwtVerifier: sdk.JwtVerifier,
   IamClient: sdk.IamClient,
   HttpPermissionResolver: sdk.HttpPermissionResolver,

@@ -1,6 +1,6 @@
 import { Injectable, CanActivate, ExecutionContext, UnauthorizedException, ServiceUnavailableException, Inject } from '@nestjs/common'
 import { Reflector } from '@nestjs/core'
-import { JwtVerifier, HttpPermissionResolver, parseRolesClaim } from '@axis-iam/vertex/server'
+import { JwtVerifier, HttpPermissionResolver, parseRolesClaim, isMachineToken, machineFromVerifiedJwt, AuthenticationDependencyError } from '@axis-iam/vertex/server'
 import { IS_PUBLIC_METADATA } from './constants.js'
 
 /**
@@ -24,11 +24,17 @@ export class IamAuthGuard implements CanActivate {
     if (isPublic) return true
 
     const request = ctx.switchToHttp().getRequest()
+    delete request.user
+    delete request.machine
     const token = this.extractBearer(request)
     if (!token) throw new UnauthorizedException('Missing bearer token')
 
     try {
       const payload = await this.verifier.verify(token)
+      if (isMachineToken(payload)) {
+        request.machine = machineFromVerifiedJwt(payload)
+        return true
+      }
       const appId = payload.app_id?.trim()
       if (!appId) throw new UnauthorizedException('Missing app_id claim')
       const roles = parseRolesClaim(payload.roles)
@@ -45,6 +51,7 @@ export class IamAuthGuard implements CanActivate {
       request.user = { ...payload, permissions: [...perms] }
       return true
     } catch (error) {
+      if (error instanceof AuthenticationDependencyError) throw new ServiceUnavailableException('Authentication service unavailable')
       if (error instanceof ServiceUnavailableException) throw error
       throw new UnauthorizedException('Invalid or expired token')
     }
