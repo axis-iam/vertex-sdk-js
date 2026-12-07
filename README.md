@@ -2,6 +2,22 @@
 
 JavaScript and TypeScript packages for integrating Axis Vertex authentication, RBAC permissions, and security controls.
 
+## Opaque resource access tokens (candidate)
+
+Deploy resource verification before changing a Client's issuance format. JWT remains the default accepted format.
+For Node resource APIs, explicitly configure `acceptedTokenFormats: ['JWT', 'OPAQUE']` and
+`introspection: { endpoint: issuer + '/oauth2/introspect', clientId: resourceClientId, clientSecret: serverSecret }`
+alongside the trusted `issuer`, `endpoint` and `resourceAudience`. Use `AccessTokenVerifier` from
+`@axis-iam/vertex/server`, `iamAuth` for Express, or `IamModule.forRoot` for Nest. Enable
+`allowMachineTokens: true` only for resource APIs accepting application machine callers.
+
+The introspecting WEB/M2M confidential Client must have explicit verification permission in the same Application.
+Keep its credentials on the resource server; SPA/Native/browser code never receives them. Each Opaque request
+checks IAM current state with zero positive/negative cache, no retries or JWT fallback. Invalid/inactive tokens
+return 401, missing scope 403, and introspection failures 503. JWT and Opaque coexist during JWT→Opaque→JWT;
+changing issuance does not revoke existing tokens. Retain JWT acceptance until old JWTs expire. ID tokens and
+IAM management tokens remain JWT. The `examples` and clean consumer use exact candidate tarballs, not a new release.
+
 ## Current candidate and integration map
 
 This checkout is an **unpublished documentation/API candidate**, not a new npm release. The package manifests still

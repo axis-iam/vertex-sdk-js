@@ -1,13 +1,13 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
 import {
-  JwtVerifier,
+  AccessTokenVerifier,
   IamClient,
   HttpPermissionResolver,
   parseRolesClaim,
   isMachineToken,
   machineFromVerifiedJwt,
   AuthenticationDependencyError,
-  type IamSdkConfig,
+  type ServerResourceConfig,
 } from '@axis-iam/vertex/server'
 
 /**
@@ -24,8 +24,8 @@ import {
  * }))
  * ```
  */
-export function iamAuth(config: IamSdkConfig): RequestHandler {
-  const verifier = new JwtVerifier(config)
+export function iamAuth(config: ServerResourceConfig): RequestHandler {
+  const verifier = new AccessTokenVerifier(config)
   const client = new IamClient(config)
   const resolver = new HttpPermissionResolver(client, config)
 

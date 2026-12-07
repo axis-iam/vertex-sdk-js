@@ -1,7 +1,8 @@
 import { Module, type DynamicModule } from '@nestjs/common'
 import { APP_GUARD } from '@nestjs/core'
 import {
-  type IamSdkConfig,
+  type ServerResourceConfig,
+  AccessTokenVerifier,
   IamClient,
   JwtVerifier,
   HttpPermissionResolver,
@@ -14,7 +15,7 @@ import { IAM_CONFIG } from './constants.js'
 import { IamAuthGuard } from './iam-auth.guard.js'
 import { RequirePermGuard } from './require-perm.guard.js'
 
-export interface IamModuleConfig extends IamSdkConfig {
+export interface IamModuleConfig extends ServerResourceConfig {
   permissionManifest?: {
     portalApiEndpoint: string
     manifest: PermissionManifest
@@ -36,7 +37,7 @@ export class IamModule {
         },
         {
           provide: JwtVerifier,
-          useFactory: () => new JwtVerifier(config),
+          useFactory: () => new AccessTokenVerifier(config),
         },
         {
           provide: HttpPermissionResolver,

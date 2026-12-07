@@ -32,6 +32,8 @@ export { JwtVerifier, parseRolesClaim, AuthenticationDependencyError } from './j
 export { ClientCredentialsTokenClient, MachineTokenError, isMachineToken, machineFromVerifiedJwt, hasMachineScope } from './jwt/machine.js'
 export type { MachinePrincipal, MachineAccessToken } from './jwt/machine.js'
 export type { IamJwtPayload } from './jwt/verifier.js'
+export { AccessTokenVerifier } from './jwt/access-token-verifier.js'
+export type { ServerResourceConfig } from './jwt/access-token-verifier.js'
 
 export type { PermissionDefinition, PermissionKey } from './authz/permission.js'
 export { permKey, toAuthority, fromAuthority } from './authz/permission.js'

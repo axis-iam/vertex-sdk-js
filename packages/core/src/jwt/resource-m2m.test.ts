@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { JwtVerifier } from './verifier.js'
 import { ClientCredentialsTokenClient, machineFromVerifiedJwt } from './machine.js'
+import { AccessTokenVerifier } from './access-token-verifier.js'
 
 const keys = await generateKeyPair('ES256')
 const jwk = { ...await exportJWK(keys.publicKey), kid: 'resource-test', alg: 'ES256', use: 'sig' }
@@ -10,7 +11,17 @@ let issuer = ''
 let tokenResponse: object = {}
 let captured: URLSearchParams | undefined
 let permissionCalls = 0
+let introspectionCalls = 0
+let introspectionStatus = 200
+let introspectionResponse: object = { active: false }
 const server = createServer(async (request, response) => {
+  if (request.url === '/oauth2/introspect') {
+    introspectionCalls++
+    expect(request.headers.authorization).toBe('Basic ' + btoa('resource:fixture-only'))
+    expect(request.headers['cache-control']).toBe('no-store')
+    response.writeHead(introspectionStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify(introspectionResponse))
+    return
+  }
   if (request.url === '/oauth2/jwks') { response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ keys: [jwk] })); return }
   if (request.url === '/oauth2/token') {
     let body = ''
@@ -42,6 +53,31 @@ async function signed(overrides: Record<string, unknown> = {}) {
 }
 
 describe('Resource M2M security vectors', () => {
+  it('checks Opaque state on every call, separates dependency failure, and never downgrades to JWT', async () => {
+    const verifier = new AccessTokenVerifier({ endpoint: issuer, resourceAudience: 'api://orders', allowMachineTokens: true,
+      acceptedTokenFormats: ['JWT', 'OPAQUE'], introspection: { endpoint: issuer + '/oauth2/introspect', clientId: 'resource', clientSecret: 'fixture-only' } })
+    const now = Math.floor(Date.now() / 1000)
+    const active = { active: true, iss: issuer, aud: ['api://orders'], sub: 'client:service-a', app_id: '019a9fff-1234-7000-8000-000000000001',
+      client_id: 'service-a', azp: 'service-a', token_use: 'machine', grant_type: 'client_credentials', jti: 'opaque-id',
+      iat: now, exp: now + 300, scope: 'orders:read', scp: ['orders:read'] }
+    const value = 'av_at_v1_' + 'a'.repeat(43)
+    const before = introspectionCalls
+    introspectionResponse = active
+    await expect(verifier.verify(value)).resolves.toMatchObject({ sub: 'client:service-a' })
+    introspectionResponse = { active: false }
+    await expect(verifier.verify(value)).rejects.toThrow('Inactive')
+    introspectionStatus = 503
+    await expect(verifier.verify(value)).rejects.toMatchObject({ name: 'AuthenticationDependencyError' })
+    introspectionStatus = 200
+    introspectionResponse = active
+    await expect(verifier.verify(value)).resolves.toMatchObject({ sub: 'client:service-a' })
+    introspectionResponse = { ...active, iss: 'https://foreign.example' }
+    await expect(verifier.verify(value)).rejects.toThrow('binding')
+    introspectionResponse = { active: 'true' }
+    await expect(verifier.verify(value)).rejects.toMatchObject({ name: 'AuthenticationDependencyError' })
+    await expect(verifier.verify('av_at_v2_' + 'a'.repeat(43))).rejects.toThrow()
+    expect(introspectionCalls - before).toBe(6)
+  })
   it('requires opt-in and returns an immutable exact-scope machine principal', async () => {
     const token = await signed()
     await expect(new JwtVerifier({ endpoint: issuer, resourceAudience: 'api://orders' }).verify(token)).rejects.toThrow()

@@ -39,10 +39,11 @@ if (previous?.status === 'PASS') {
 const priorConsumer = join(consumer, 'verify.mjs')
 let codeUnchanged = previousContents.size === packages.length && existsSync(priorConsumer)
   && readFileSync(priorConsumer).equals(readFileSync(join(root, 'testdata/resource-m2m-consumer.mjs')))
-const fixture = resolve(process.env.RESOURCE_M2M_FIXTURE ?? join(root, '../../axis-iam/build/resource-m2m/private/fixture.json'))
+if (!process.env.RESOURCE_M2M_FIXTURE) throw new Error('Explicit task-owned RESOURCE_M2M_FIXTURE is required')
+const fixture = resolve(process.env.RESOURCE_M2M_FIXTURE)
 const runtime = JSON.parse(readFileSync(fixture, 'utf8'))
 const health = await fetch(runtime.issuer + '/actuator/health', { signal: AbortSignal.timeout(5000) })
-if (!health.ok || (await health.json()).status !== 'UP') throw new Error('Complete fixed Server candidate must be ready before SDK consumers')
+if (!health.ok || (await health.json()).status !== 'UP') throw new Error('Task-owned Server candidate must be ready before SDK consumers')
 environment.RESOURCE_M2M_FIXTURE = fixture
 for (const name of packages) run('pnpm', ['exec', 'tsup'], join(root, 'packages', name))
 const archives = []
@@ -71,7 +72,7 @@ for (const name of ['vertex', 'vertex-express', 'vertex-nestjs']) {
   if (JSON.stringify(metadata).includes('workspace:')) throw new Error('Unrewritten workspace dependency in archive')
 }
 writeFileSync(join(consumer, 'verify.mjs'), readFileSync(join(root, 'testdata/resource-m2m-consumer.mjs')))
-if (!codeUnchanged) run('node', ['verify.mjs'], consumer)
+run('node', ['verify.mjs'], consumer)
 const artifacts = Object.fromEntries(archives.map(path => [path.split('/').at(-1), createHash('sha256').update(readFileSync(path)).digest('hex')]))
 const paths = spawnSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root, encoding: 'utf8' }).stdout.split('\0').filter(Boolean).sort()
 if (paths.some(path => path.startsWith('build/'))) throw new Error('Generated consumer artifacts must be ignored before recording source identity')
@@ -81,8 +82,8 @@ const lock = JSON.parse(readFileSync(join(consumer, 'package-lock.json')))
 const dependencies = Object.fromEntries(Object.entries(lock.packages).filter(([path]) => path.startsWith('node_modules/@axis-iam/'))
   .map(([path, value]) => [path, { resolved: value.resolved, integrity: value.integrity }]))
 writeFileSync(resultPath, JSON.stringify({ status: 'PASS', sourceSha256: source.digest('hex'), artifacts, dependencies,
-  publicServerExports: ['ClientCredentialsTokenClient', 'JwtVerifier', 'MachineTokenError'], fixture: 'dedicated fixed V146 Server',
-  consumer: 'fresh npm tarball installation', requests: 'Express/Nest 200,401,403,503; actual cross-App JWT',
+  publicServerExports: ['ClientCredentialsTokenClient', 'JwtVerifier', 'AccessTokenVerifier', 'MachineTokenError'], fixture: runtime.runtimeIdentity,
+  consumer: 'fresh npm tarball installation', requests: 'Express/Nest JWT/Opaque/JWT 200,401,403,503; actual cross-App and strict revoke',
   behaviorEvidence: codeUnchanged ? { reusedFromSource: previous.sourceSha256,
     reason: 'All three verified archives have identical non-README bytes and the consumer is unchanged; refreshed build, archives and dependency origins',
     reusedEvidence: previous.behaviorEvidence ?? null } : { executed: 'named tests and actual Server framework requests' } }, null, 2))

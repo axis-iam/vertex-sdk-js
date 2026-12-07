@@ -39,8 +39,9 @@ export function parseRolesClaim(value: unknown): string[] {
 export class JwtVerifier {
   private jwks: ReturnType<typeof createRemoteJWKSet>
 
-  constructor(private config: Pick<IamSdkConfig, 'endpoint' | 'resourceAudience' | 'jwksRefreshMs' | 'allowMachineTokens'>) {
+  constructor(private config: Pick<IamSdkConfig, 'endpoint' | 'resourceAudience' | 'jwksRefreshMs' | 'allowMachineTokens'>, private issuer = config.endpoint) {
     trustedIssuer(config.endpoint)
+    trustedIssuer(issuer)
     if (!config.resourceAudience.trim()) throw new TypeError('Resource audience is required')
     this.jwks = createRemoteJWKSet(
       new URL(`${config.endpoint}/oauth2/jwks`),
@@ -54,7 +55,7 @@ export class JwtVerifier {
     try {
       const machine = isMachineToken(decodeJwt(token))
       result = await jwtVerify(token, this.jwks, {
-        issuer: this.config.endpoint, audience: this.config.resourceAudience,
+        issuer: this.issuer, audience: this.config.resourceAudience,
         algorithms: ['ES256', 'RS256'], clockTolerance: machine ? 30 : 0,
       })
     } catch (error) {
