@@ -2,6 +2,18 @@
 
 NestJS module, guards and decorators for Axis Vertex server applications.
 
+## Framework dependency security
+
+Nest 10 and 11 remain supported peers. Applications own Nest's platform adapter and its Express, `body-parser`,
+`proxy-addr`, `qs` and `multer` dependency graph. The SDK tarball does not embed those frameworks. Nest 11.2.9 or
+later includes `multer` 2.5.0; use current resolved HTTP parsers as described in the Express adapter README.
+
+Nest 10.4.22 still pins older parser/upload dependencies. Installing the SDK does not repair those pins. A Nest 10
+application that stays on that line must explicitly resolve and validate security updates in its own package manager,
+including `body-parser` 1.20.9, `proxy-addr` 2.0.8, `qs` 6.16.1 or later, and `multer` 2.5.0. Validate any application
+upload interceptors and limits when overriding Multer. The SDK compatibility checks cover native authentication and
+permission guards; they do not certify application-specific upload handlers.
+
 This README describes the current **unpublished candidate**, not an npm beta release. Package version `0.1.0` does not identify the new APIs; older preview tarballs remain separate. See the [candidate and integration map](../../docs/current-integration.md) before choosing matching reviewed artifacts.
 
 ## Connected application BFF (Nest Express adapter)

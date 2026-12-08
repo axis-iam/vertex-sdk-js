@@ -13,7 +13,7 @@
     "clean": "pnpm -r exec node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "devDependencies": {
-    "@vitest/coverage-v8": "^4.1.4",
+    "@vitest/coverage-v8": "^4.1.12",
     "esbuild": "^0.25.0",
     "typescript": "^5.7.0"
   },

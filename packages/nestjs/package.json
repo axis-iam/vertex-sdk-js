@@ -29,13 +29,13 @@
   },
   "devDependencies": {
     "@axis-iam/vertex": "workspace:0.1.0",
-    "@nestjs/common": "^11.0.0",
-    "@nestjs/core": "^11.0.0",
-    "@nestjs/testing": "^11.0.0",
+    "@nestjs/common": "^11.2.9",
+    "@nestjs/core": "^11.2.9",
+    "@nestjs/testing": "^11.2.9",
     "reflect-metadata": "^0.2.0",
     "tsup": "^8.0.0",
     "typescript": "^5.7.0",
-    "vitest": "^4.0.0"
+    "vitest": "^4.1.12"
   },
   "keywords": ["iam", "nestjs", "auth", "guard", "rbac"],
   "license": "Apache-2.0",

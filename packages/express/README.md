@@ -1,5 +1,13 @@
 # @axis-iam/vertex-express
 
+## Framework dependency security
+
+Express is an application-owned peer dependency. This adapter supports Express 4 and 5; its tarball does not embed
+Express or its HTTP parsers. Keep the application's lockfile current, including `proxy-addr` 2.0.8 or later,
+`body-parser` 1.20.9 (Express 4) or 2.4.0 (Express 5) or later, and `qs` 6.16.1 or later. Compatibility with an older
+Express release does not certify that release's transitive dependencies. Compressed JSON parsing uses Express's
+parser, including when parsing runs before authentication.
+
 Express authentication and permission middleware for Axis Vertex server applications.
 
 This README describes the current **unpublished candidate**, not an npm beta release. Package version `0.1.0` does not identify the new APIs; older preview tarballs remain separate. See the [candidate and integration map](../../docs/current-integration.md) before choosing matching reviewed artifacts.

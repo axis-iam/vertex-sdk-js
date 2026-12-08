@@ -7,9 +7,9 @@
     "start": "tsx src/app.ts"
   },
   "dependencies": {
-    "@nestjs/common": "^11.0.0",
-    "@nestjs/core": "^11.0.0",
-    "@nestjs/platform-express": "^11.0.0",
+    "@nestjs/common": "^11.2.9",
+    "@nestjs/core": "^11.2.9",
+    "@nestjs/platform-express": "^11.2.9",
     "@axis-iam/vertex": "workspace:*",
     "@axis-iam/vertex-nestjs": "workspace:*",
     "reflect-metadata": "^0.2.0"
