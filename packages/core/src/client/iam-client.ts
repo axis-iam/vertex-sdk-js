@@ -1,7 +1,9 @@
 import type { IamSdkConfig } from '../config.js'
+import { AuthorizationError, authorizationHttpError } from './authorization-error.js'
 import { parseCurrentUser } from './current-user.js'
 import type { CurrentUser } from './current-user.js'
 import type {
+  AuthorizationResponse,
   RequestPasswordResetInput,
   ResetPasswordInput,
   ResolvePermissionsResponse,
@@ -26,6 +28,52 @@ export class IamClient {
     return this.fetchWithRetry(`${this.endpoint}/api/v1/auth/me`,
       { method: 'GET', headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' } },
       parseCurrentUser)
+  }
+
+  /** Check 1–50 concrete permissions once in the current user's token context. */
+  async authorize(userAccessToken: string, permissions: readonly string[]): Promise<AuthorizationResponse> {
+    if (typeof userAccessToken !== 'string' || !/^[a-zA-Z0-9._~+/-]+=*$/.test(userAccessToken)) {
+      throw new TypeError('A user access token is required')
+    }
+    const checks = authorizationChecks(permissions)
+    const url = authorizationUrl(this.endpoint)
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'POST',
+      credentials: 'omit',
+      redirect: 'manual',
+      cache: 'no-store',
+      headers: {
+        Authorization: 'Bearer ' + userAccessToken,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      // A one-shot stream prevents fetch from replaying this POST on HTTP 421.
+      body: new Blob([JSON.stringify({ checks })]).stream(),
+      duplex: 'half',
+    }
+    const { response, body } = await this.fetchTextWithTimeout(url, init).catch((error: unknown) => {
+      if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+        throw new DOMException('Authorization request timed out', 'TimeoutError')
+      }
+      throw new TypeError('Authorization transport failed')
+    })
+
+    if (!response.ok) {
+      let payload: unknown
+      try {
+        payload = parseStrictJSON(body)
+      } catch {
+        // A malformed body still carries an HTTP failure and an independent retry hint.
+        payload = undefined
+      }
+      throw authorizationHttpError(response, payload)
+    }
+    if (response.status !== 200) throw new AuthorizationError('protocol', response.status)
+    try {
+      return parseAuthorization(parseStrictJSON(body), checks)
+    } catch {
+      throw new AuthorizationError('protocol', response.status)
+    }
   }
 
   constructor(config: Pick<IamSdkConfig, 'endpoint' | 'clientId' | 'clientSecret'>) {
@@ -271,6 +319,59 @@ function rejectDuplicateJSONMembers(body: string): void {
 
 const CONCRETE_PERMISSION = /^[a-z0-9_-]{1,128}:[a-z0-9_-]{1,128}$/
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+function authorizationChecks(permissions: readonly string[]): { permission: string }[] {
+  if (!Array.isArray(permissions) || permissions.length < 1 || permissions.length > 50) {
+    throw new TypeError('Expected 1–50 permissions')
+  }
+  // Snapshot by position, including duplicates, and reject holes before any I/O.
+  const checks = []
+  const count = permissions.length
+  for (let index = 0; index < count; index++) {
+    const permission: unknown = permissions[index]
+    if (typeof permission !== 'string' || !CONCRETE_PERMISSION.test(permission)) {
+      throw new TypeError('Expected a concrete resource:action permission')
+    }
+    checks.push({ permission })
+  }
+  return checks
+}
+
+function authorizationUrl(endpoint: string): string {
+  let url: URL
+  try {
+    url = new URL(endpoint)
+  } catch {
+    throw new TypeError('Invalid authorization endpoint')
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(endpoint)) {
+    throw new TypeError('Invalid authorization endpoint')
+  }
+  url.pathname = url.pathname.replace(/\/$/, '') + '/api/v1/authorize'
+  return url.href
+}
+
+function parseAuthorization(value: unknown, checks: { permission: string }[]): AuthorizationResponse {
+  const payload = exactRecord(value, ['allowed', 'results'], 'authorization')
+  if (!Array.isArray(payload.results) || payload.results.length !== checks.length) {
+    throw new TypeError('Invalid authorization result count')
+  }
+  const results = payload.results.map((item: unknown, index) => {
+    const hasReason = typeof item === 'object' && item !== null && 'reason' in item
+    const fields = hasReason ? ['check', 'allowed', 'reason'] : ['check', 'allowed']
+    const { check, allowed, reason } = exactRecord(item, fields, 'authorization check')
+    const label = 'permission:' + checks[index].permission
+    if (check !== label || typeof allowed !== 'boolean') {
+      throw new TypeError('Invalid authorization result')
+    }
+    if (!hasReason) return { check: label, allowed }
+    if (typeof reason !== 'string') throw new TypeError('Invalid authorization reason')
+    return { check: label, allowed, reason }
+  })
+  const allowed = results.every(result => result.allowed)
+  if (payload.allowed !== allowed) throw new TypeError('Inconsistent authorization decision')
+  return { allowed, results }
+}
 
 function parseResolvePermissions(value: unknown): ResolvePermissionsResponse {
   const payload = exactRecord(value, ['permissions'], 'permission resolve')

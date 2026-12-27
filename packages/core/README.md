@@ -45,6 +45,45 @@ Provider navigation uses `await transaction.authorizeProvider(providerId)`, retu
 
 The public `PendingAuthorizationStore` is shared by CUSTOM and existing HOSTED navigation. HOSTED saves only state/verifier/owner/context/deadline, never fabricated transaction control; it retains its real server authorization/branding route. Both use bounded sessionStorage with explicit failure, not ordinary token storage. Provider authorize accepts exactly one optional `registrationGrantToken` (max 2048) or `registrationAccessCode` (max 128); these gate registration, not authentication/MFA. The separate server_session transport is documented below.
 
+## Live current-user authorization (server only)
+
+Construct `IamClient` with your Server `endpoint` and confidential `clientId` and `clientSecret`.
+Pass the current user's raw access token to `authorize` immediately before the business write.
+The Server derives the Application, user and Organization from that credential. Verify that the
+operation targets the same Organization as the authenticated context. To change Organizations,
+switch context first and use the resulting token. Use account permission summaries for display.
+The host owns object, state and concurrency checks when committing the write.
+
+```ts
+import { IamClient } from '@axis-iam/vertex/server'
+
+export async function resolveTicket(
+  client: IamClient,
+  userAccessToken: string,
+  commit: () => Promise<void>,
+) {
+  const decision = await client.authorize(userAccessToken, ['ticket:read', 'ticket:resolve'])
+  if (!decision.allowed) return 'denied'
+  await commit()
+  return 'committed'
+}
+```
+
+Each call sends one user Bearer POST to `/api/v1/authorize` with only `checks`. The SDK omits
+client credentials and cookies, blocks redirects and performs zero automatic retries.
+Supply 1–50 concrete `resource:action` keys. Each segment accepts 1–128 lowercase ASCII letters,
+digits, underscores or hyphens. Wildcards are reserved for stored grants.
+`AuthorizationResponse.results` preserves order and duplicates. Each `AuthorizationCheckResult` has
+a `permission:`-prefixed `check`, a boolean `allowed` and an optional explanatory `reason`.
+A partial denial returns `allowed: false`. Use each decision only for that operation.
+
+Let failures propagate before calling `commit`. Catch `AuthorizationError` from the same server
+entry point to inspect `kind` (`http` or `protocol`) and `status`. HTTP failures may include a trusted
+`code` and `retryAfterSeconds`. For example, HTTP 503 can identify `AUTHORIZATION_UNAVAILABLE` or
+`TOKEN_REVOCATION_UNAVAILABLE`. A five-second deadline covers the response body and raises
+`TimeoutError`. Invalid input and network failures raise `TypeError`. After recovery, obtain a
+fresh decision before proceeding.
+
 ## Registration grant management (server only)
 
 Import `PortalOpenApiClient`, `PortalOpenApiError`, `RegistrationGrantDeliveryInput`, and

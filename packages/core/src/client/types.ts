@@ -14,6 +14,19 @@ export interface PermissionsSnapshot {
   }>
 }
 
+/** Result of one or more current-user permission checks. */
+export interface AuthorizationResponse {
+  allowed: boolean
+  results: AuthorizationCheckResult[]
+}
+
+/** One permission result, in the same position as the submitted permission. */
+export interface AuthorizationCheckResult {
+  check: string
+  allowed: boolean
+  reason?: string
+}
+
 /** Request body for POST /api/v1/auth/password/forgot */
 export interface RequestPasswordResetInput {
   email: string

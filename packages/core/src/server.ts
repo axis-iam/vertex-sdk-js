@@ -73,6 +73,8 @@ export {
 } from './authz/wildcard.js'
 
 export { IamClient } from './client/iam-client.js'
+export { AuthorizationError } from './client/authorization-error.js'
+export type { AuthorizationResponse, AuthorizationCheckResult } from './client/types.js'
 export {
   PortalOpenApiClient,
   PortalOpenApiError,

@@ -33,6 +33,28 @@ describe('IamClient', () => {
       .toThrow(/confidential ApplicationClient/)
   })
 
+  it('reads current-user context with user credentials and the existing read retry policy', async () => {
+    vi.useFakeTimers()
+    const fixture = JSON.parse(readFileSync(new URL('../../../../testdata/current-user.json', import.meta.url), 'utf8'))
+    const request = vi.fn().mockResolvedValueOnce(rawResponse('{}', 503)).mockResolvedValueOnce(jsonResponse(fixture))
+    vi.stubGlobal('fetch', request)
+    try {
+      await expect(client.getCurrentUser(' ')).rejects.toThrow(TypeError)
+      expect(request).not.toHaveBeenCalled()
+      const user = client.getCurrentUser('user-token')
+      await vi.advanceTimersByTimeAsync(1000)
+      await expect(user).resolves.toEqual(fixture)
+      expect(request).toHaveBeenCalledTimes(2)
+      for (const [url, init] of request.mock.calls) {
+        expect(url).toBe('https://auth.example.com/api/v1/auth/me')
+        expect(init.method).toBe('GET')
+        expect(init.headers).toEqual({ Authorization: 'Bearer user-token', Accept: 'application/json' })
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('resolvePermissions sends POST with correct body', async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ permissions: ['posts:read'] }))
     globalThis.fetch = fetchMock
