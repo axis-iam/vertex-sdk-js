@@ -1,3 +1,11 @@
+import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
+import type { DirectoryRequest } from './user-directory-transport.js'
+import { checkDirectoryEndpoint, directoryRequest, directoryToken, USERS_READ_SCOPE } from './user-directory-http.js'
+import { directoryId, directoryIds, directorySearch, parseUserBatch, parseUserPage, parseUserSummary } from './user-directory.js'
+import type { UserBatchGetResponse, UserDirectoryRequestOptions, UserPage, UserSearchOptions, UserSummary } from './user-directory.js'
+
+export { PortalOpenApiError, PortalOpenApiTokenError, USERS_READ_SCOPE }
+
 export const PORTAL_OPEN_API_READ_SCOPE = 'portal:openapi:read'
 export const PORTAL_OPEN_API_WRITE_SCOPE = 'portal:openapi:write'
 export const REGISTRATION_GRANTS_READ_SCOPE = 'registration_grants:read'
@@ -19,6 +27,7 @@ export const USER_ROLES_READ_SCOPE = 'user_roles:read'
 export const USER_ROLES_WRITE_SCOPE = 'user_roles:write'
 
 export type PortalOpenApiScope =
+  | typeof USERS_READ_SCOPE
   | typeof PORTAL_OPEN_API_READ_SCOPE
   | typeof PORTAL_OPEN_API_WRITE_SCOPE
   | typeof REGISTRATION_GRANTS_READ_SCOPE
@@ -324,6 +333,7 @@ interface TokenResponse {
 const DEFAULT_TIMEOUT_MS = 5_000
 const DEFAULT_TOKEN_SKEW_SECONDS = 30
 const SUPPORTED_SCOPES = new Set<PortalOpenApiScope>([
+  USERS_READ_SCOPE,
   PORTAL_OPEN_API_READ_SCOPE,
   PORTAL_OPEN_API_WRITE_SCOPE,
   REGISTRATION_GRANTS_READ_SCOPE,
@@ -347,41 +357,11 @@ const PORTAL_ERROR_CODES = new Set([
   'OPEN_API_INVALID_AUDIENCE',
 ])
 
-export class PortalOpenApiError extends Error {
-  readonly status: number
-  readonly code: string
-  readonly details: unknown
-  readonly retryAfter?: string
-
-  constructor(message: string, status: number, code: string, details?: unknown, retryAfter?: string) {
-    super(message)
-    this.name = 'PortalOpenApiError'
-    this.status = status
-    this.code = code
-    this.details = details
-    this.retryAfter = retryAfter
-  }
-}
-
-export class PortalOpenApiTokenError extends Error {
-  readonly status?: number
-  readonly code: string
-  readonly details: unknown
-
-  constructor(message: string, code: string, status?: number, details?: unknown) {
-    super(message)
-    this.name = 'PortalOpenApiTokenError'
-    this.status = status
-    this.code = code
-    this.details = details
-  }
-}
-
 /**
  * Server-side client for iam-portal `/open/v1/**`.
  *
  * This client first obtains a `client_credentials` machine token from iam-server
- * with an explicit `portal:openapi:read` or `portal:openapi:write` scope, then
+ * with the operation's explicit scope, then
  * sends only `Authorization: Bearer <machine_token>` to iam-portal. It is not a
  * browser/React client and must not be bundled with a public SPA.
  */
@@ -392,7 +372,7 @@ export class PortalOpenApiClient {
   private readonly clientSecret: string
   private readonly tokenSkewSeconds: number
   private readonly timeoutMs: number
-  private readonly tokenCache = new Map<PortalOpenApiScope, PortalOpenApiMachineToken>()
+  private readonly tokenCache = new Map<PortalOpenApiScope, { token?: PortalOpenApiMachineToken }>()
 
   constructor(config: PortalOpenApiClientConfig) {
     if (!config.issuer?.trim()) {
@@ -426,6 +406,37 @@ export class PortalOpenApiClient {
     }
     const scope = scopeForMethod(normalizedMethod)
     return this.requestJsonWithScope(method, path, scope, body)
+  }
+
+  /** Read the current application user. An invisible user raises a 404. */
+  async getUser(userId: string, options: UserDirectoryRequestOptions = {}): Promise<UserSummary> {
+    const id = directoryId(userId)
+    return this.readDirectory('/open/v1/users/' + id, options.signal, body => parseUserSummary(body, id))
+  }
+
+  /** Read one page in Portal order, including empty pages beyond the end. */
+  async searchUsers(options: UserSearchOptions = {}): Promise<UserPage> {
+    const query = directorySearch(options)
+    return this.readDirectory(query.path, options.signal, body => parseUserPage(body, query))
+  }
+
+  /** Resolve 1–100 IDs in one request, preserving duplicates and invisible positions. */
+  async batchGetUsers(userIds: readonly string[], options: UserDirectoryRequestOptions = {}): Promise<UserBatchGetResponse> {
+    const ids = directoryIds(userIds)
+    return this.readDirectory('/open/v1/users:batchGet', options.signal, body => parseUserBatch(body, ids), ids)
+  }
+
+  private async readDirectory<T>(path: string, signal: AbortSignal | undefined, decode: (body: unknown) => T, userIds?: string[]): Promise<T> {
+    checkDirectoryEndpoint(this.portalEndpoint)
+    const token = await this.machineToken(USERS_READ_SCOPE, signal)
+    const headers: Record<string, string> = { Authorization: 'Bearer ' + token.accessToken, Accept: 'application/json' }
+    const init: DirectoryRequest = { method: 'GET', headers, signal }
+    if (userIds) {
+      init.method = 'POST'
+      headers['Content-Type'] = 'application/json'
+      init.body = JSON.stringify({ userIds })
+    }
+    return directoryRequest('portal', this.portalUrl(path), init, this.timeoutMs, decode)
   }
 
   async listRegistrationGrants(options: RegistrationGrantListOptions = {}): Promise<RegistrationGrantPage> {
@@ -742,15 +753,25 @@ export class PortalOpenApiClient {
   }
 
   async getMachineToken(scope: PortalOpenApiScope): Promise<PortalOpenApiMachineToken> {
+    // Keep the cached credentials private even if a caller mutates its returned token.
+    return { ...await this.machineToken(scope) }
+  }
+
+  private async machineToken(scope: PortalOpenApiScope, signal?: AbortSignal): Promise<PortalOpenApiMachineToken> {
     this.assertSupportedScope(scope)
 
-    const cached = this.tokenCache.get(scope)
-    if (cached && cached.expiresAtMs > Date.now()) {
-      return cached
+    // Clearing a scope detaches its entry, including any issuance still in flight.
+    let entry = this.tokenCache.get(scope)
+    if (!entry) {
+      entry = {}
+      this.tokenCache.set(scope, entry)
+    }
+    if (entry.token && entry.token.expiresAtMs > Date.now()) {
+      return entry.token
     }
 
-    const token = await this.requestMachineToken(scope)
-    this.tokenCache.set(scope, token)
+    const token = await this.requestMachineToken(scope, signal)
+    entry.token = token
     return token
   }
 
@@ -762,22 +783,27 @@ export class PortalOpenApiClient {
     this.tokenCache.clear()
   }
 
-  private async requestMachineToken(scope: PortalOpenApiScope): Promise<PortalOpenApiMachineToken> {
-    this.assertSupportedScope(scope)
-
+  private async requestMachineToken(scope: PortalOpenApiScope, signal?: AbortSignal): Promise<PortalOpenApiMachineToken> {
     const body = new URLSearchParams()
     body.set('grant_type', 'client_credentials')
     body.set('scope', scope)
 
-    const response = await this.fetchWithTimeout(`${this.issuer}/oauth2/token`, {
-      method: 'POST',
+    const url = this.issuer + '/oauth2/token'
+    const init = {
+      method: 'POST' as const,
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Authorization: `Basic ${encodeBasicAuth(this.clientId, this.clientSecret)}`,
       },
       body: body.toString(),
-    })
+    }
+    if (scope === USERS_READ_SCOPE) {
+      checkDirectoryEndpoint(this.issuer)
+      const token = await directoryRequest('token', url, { ...init, signal }, this.timeoutMs, directoryToken)
+      return this.expiringToken(scope, token.accessToken, token.expiresIn)
+    }
 
+    const response = await this.fetchWithTimeout(url, init)
     const payload = await parseTokenResponse(response)
     if (!response.ok) {
       throw new PortalOpenApiTokenError(
@@ -803,9 +829,13 @@ export class PortalOpenApiClient {
       throw new PortalOpenApiTokenError(`Token response does not include requested scope ${scope}`, 'invalid_scope', response.status, payload)
     }
 
-    const ttlMs = Math.max((payload.expires_in - this.tokenSkewSeconds) * 1000, 0)
+    return this.expiringToken(scope, payload.access_token, payload.expires_in)
+  }
+
+  private expiringToken(scope: PortalOpenApiScope, accessToken: string, expiresIn: number): PortalOpenApiMachineToken {
+    const ttlMs = Math.max((expiresIn - this.tokenSkewSeconds) * 1000, 0)
     return {
-      accessToken: payload.access_token,
+      accessToken,
       scope,
       expiresAtMs: Date.now() + ttlMs,
     }

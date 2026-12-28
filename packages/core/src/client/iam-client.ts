@@ -246,7 +246,7 @@ function isRetryableRequestError(error: unknown): boolean {
   return !(typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError')
 }
 
-function parseStrictJSON(body: string): unknown {
+export function parseStrictJSON(body: string): unknown {
   const value: unknown = JSON.parse(body)
   rejectDuplicateJSONMembers(body)
   return value
@@ -395,7 +395,7 @@ function parsePermissionsSnapshot(value: unknown, clientId: string): Permissions
   return { applicationId: payload.applicationId, clientId, roles }
 }
 
-function exactRecord(value: unknown, fields: string[], operation: string): Record<string, unknown> {
+export function exactRecord(value: unknown, fields: string[], operation: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError(`invalid ${operation} response`)
   const payload = value as Record<string, unknown>
   if (Object.keys(payload).length !== fields.length || fields.some((field) => !Object.prototype.hasOwnProperty.call(payload, field))) {

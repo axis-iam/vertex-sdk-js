@@ -84,6 +84,61 @@ entry point to inspect `kind` (`http` or `protocol`) and `status`. HTTP failures
 `TimeoutError`. Invalid input and network failures raise `TypeError`. After recovery, obtain a
 fresh decision before proceeding.
 
+## Application user directory (server only)
+
+Grant an IAM_MANAGEMENT machine client `users:read` for the target Application. Keep the secret
+and this client in your backend. Authorize the caller's access to the records and search criteria
+before reading the directory. The machine grant covers the entire Application.
+
+```ts
+import { PortalOpenApiClient, type UserSummary } from '@axis-iam/vertex/server'
+
+const directory = new PortalOpenApiClient({
+  issuer: process.env.IAM_ISSUER!,
+  portalEndpoint: process.env.IAM_PORTAL_ENDPOINT!,
+  clientId: process.env.IAM_MANAGEMENT_CLIENT_ID!,
+  clientSecret: process.env.IAM_MANAGEMENT_CLIENT_SECRET!,
+})
+
+// Use the verified user subject for this issuer and Application.
+async function currentUser(subject: string): Promise<UserSummary> {
+  return directory.getUser(subject)
+}
+
+async function findActiveUsers(search: string) {
+  return directory.searchUsers({ search, status: 'ACTIVE', page: 0, size: 20 })
+}
+
+// Pass at most 100 authorized records from the same Application.
+async function actorLabels(records: readonly { userId: string, savedLabel: string }[]) {
+  if (!records.length) return []
+  const { items } = await directory.batchGetUsers(records.map(record => record.userId))
+  return items.map(({ user }, i) => user?.displayName ?? user?.username ?? records[i].savedLabel)
+}
+```
+
+Store the issuer, Application ID and user ID together. A summary contains only `id`, nullable
+`displayName` and `username`, and `status` (`ACTIVE`, `PENDING`, `SUSPENDED` or `DEACTIVATED`).
+Deactivated accounts remain visible. For a historical view always use your own saved snapshot.
+Check permissions separately before performing an action.
+
+Search matches literal text in display names, usernames or primary emails. Use up to 128 Unicode
+code points after trimming. Each call returns one `{ content, page }` in creation time and ID
+descending order. Pages start at 0, default to 20 users and accept sizes 1–100. A page past the
+end is empty and retains the totals. Data can change between pages, so deduplicate by ID when
+reconciling. Batch calls accept 1–100 UUIDs including duplicates. Split larger inputs explicitly.
+An invisible user produces a 404 on single lookup and a `{ userId, user: null }` at each requested
+position in a batch. A failed batch rejects the entire call.
+
+Invalid arguments raise `TypeError`. Catch `PortalOpenApiTokenError` for token acquisition failures
+and `PortalOpenApiError` for directory failures. Check `status`, `code` and optional `retryAfter`
+(seconds as a string). Malformed successes raise `invalid_token_response` or
+`invalid_user_directory_response`. Each HTTP request has a separate `timeoutMs` deadline through
+body consumption (default 5000). Pass `{ signal }` in search options or as a second argument to
+single and batch calls. Transport codes include `request_timeout`, `request_aborted` and
+`transport_error`. The SDK makes no automatic retries. After restoring a revoked grant, call
+`directory.clearTokenCache('users:read')` and explicitly repeat the read.
+
 ## Registration grant management (server only)
 
 Import `PortalOpenApiClient`, `PortalOpenApiError`, `RegistrationGrantDeliveryInput`, and

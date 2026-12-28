@@ -79,6 +79,7 @@ export {
   PortalOpenApiClient,
   PortalOpenApiError,
   PortalOpenApiTokenError,
+  USERS_READ_SCOPE,
   PORTAL_OPEN_API_READ_SCOPE,
   PORTAL_OPEN_API_WRITE_SCOPE,
   REGISTRATION_GRANTS_READ_SCOPE,
@@ -99,6 +100,15 @@ export {
   USER_ROLES_READ_SCOPE,
   USER_ROLES_WRITE_SCOPE,
 } from './client/portal-open-api-client.js'
+export type {
+  UserStatus,
+  UserSummary,
+  UserDirectoryRequestOptions,
+  UserSearchOptions,
+  UserPage,
+  UserBatchItem,
+  UserBatchGetResponse,
+} from './client/user-directory.js'
 export type {
   RequestPasswordResetInput,
   ResetPasswordInput,
