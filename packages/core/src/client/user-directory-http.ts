@@ -5,7 +5,13 @@ import { sendDirectoryRequest, type DirectoryRequest, type DirectoryResponse } f
 
 export const USERS_READ_SCOPE = 'users:read'
 
-type Target = 'token' | 'portal'
+type Target = 'token' | 'portal' | 'member'
+
+const protocolErrors = {
+  token: 'invalid_token_response',
+  portal: 'invalid_user_directory_response',
+  member: 'invalid_organization_response',
+}
 
 const portalCodes: Record<number, readonly string[]> = {
   400: ['VALIDATION_ERROR', 'BAD_REQUEST'],
@@ -28,7 +34,8 @@ function errorCode(target: Target, status: number, body: unknown): string {
     return 'token_request_failed'
   }
   if (isRecord(body) && Object.keys(body).length === 5 && body.status === status &&
-      typeof body.error === 'string' && portalCodes[status]?.includes(body.error) &&
+      typeof body.error === 'string' && (portalCodes[status]?.includes(body.error) ||
+        (target === 'member' && status === 409 && body.error === 'CONFLICT')) &&
       typeof body.message === 'string' && body.message.trim() && isInstant(body.timestamp) &&
       isRecord(body.details) && Object.values(body.details).every(value => typeof value === 'string')) {
     return body.error
@@ -39,9 +46,12 @@ function errorCode(target: Target, status: number, body: unknown): string {
 function failure(target: Target, code: string, response?: DirectoryResponse) {
   const header = response?.retryAfter
   const retry = header && /^\d{1,10}$/.test(header) && Number(header) <= 2_147_483_647 ? header : undefined
-  return target === 'token'
-    ? new PortalOpenApiTokenError('Directory token request failed', code, response?.status, undefined, retry)
-    : new PortalOpenApiError('User directory request failed', response?.status ?? 0, code, undefined, retry)
+  if (target === 'token') return new PortalOpenApiTokenError('Machine token request failed', code, response?.status, undefined, retry)
+  if (code === protocolErrors.member) {
+    return new PortalOpenApiError('Invalid organization management response', 0, code)
+  }
+  const message = target === 'member' ? 'Organization member request failed' : 'User directory request failed'
+  return new PortalOpenApiError(message, response?.status ?? 0, code, undefined, retry)
 }
 
 export function checkDirectoryEndpoint(endpoint: string): void {
@@ -92,7 +102,7 @@ function checkDirectoryStrings(value: unknown): void {
 export async function directoryRequest<T>(target: Target, url: string, init: DirectoryRequest,
   timeoutMs: number, decode: (body: unknown) => T): Promise<T> {
   const { response, bytes } = await readResponse(target, url, init, timeoutMs)
-  const protocolError = target === 'token' ? 'invalid_token_response' : 'invalid_user_directory_response'
+  const protocolError = protocolErrors[target]
   const mediaType = response.contentType?.split(';', 1)[0].trim().toLowerCase()
   const success = response.status >= 200 && response.status < 300
   let body: unknown
@@ -117,7 +127,7 @@ export async function directoryRequest<T>(target: Target, url: string, init: Dir
   }
 }
 
-export function directoryToken(body: unknown) {
+export function directoryToken(body: unknown, expectedScope: string) {
   if (!isRecord(body) || 'error' in body || 'error_description' in body || 'error_uri' in body ||
       typeof body.access_token !== 'string' || !/^[a-zA-Z0-9._~+/-]+=*$/.test(body.access_token) ||
       typeof body.token_type !== 'string' || body.token_type.toLowerCase() !== 'bearer' ||
@@ -125,8 +135,8 @@ export function directoryToken(body: unknown) {
       !Number.isSafeInteger(body.expires_in * 1000 + Date.now())) {
     throw new TypeError('Invalid machine token response')
   }
-  if (body.scope !== USERS_READ_SCOPE) {
-    throw new PortalOpenApiTokenError('Expected directory read scope', 'invalid_scope', 200)
+  if (body.scope !== expectedScope) {
+    throw new PortalOpenApiTokenError('Expected the requested scope', 'invalid_scope', 200)
   }
   return { accessToken: body.access_token, expiresIn: body.expires_in }
 }

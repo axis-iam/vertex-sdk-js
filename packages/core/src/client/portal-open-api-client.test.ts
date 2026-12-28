@@ -1,6 +1,7 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as transport from './user-directory-transport.js'
 import {
   PORTAL_OPEN_API_READ_SCOPE,
   PORTAL_OPEN_API_WRITE_SCOPE,
@@ -40,6 +41,7 @@ describe('management DELETE responses over HTTP', () => {
         let form = ''
         for await (const part of req) form += part
         const scope = new URLSearchParams(form).get('scope')
+        res.setHeader('Content-Type', 'application/json')
         return res.end(JSON.stringify({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600, scope }))
       }
       req.resume()
@@ -103,6 +105,16 @@ describe('PortalOpenApiClient', () => {
 
   beforeEach(() => {
     vi.useRealTimers()
+    // Exercise the same request queue for member and fetch-based management operations.
+    vi.spyOn(transport, 'sendDirectoryRequest').mockImplementation(async (url, init) => {
+      const response = await fetch(url, init)
+      return {
+        status: response.status,
+        contentType: response.headers.get('Content-Type') ?? undefined,
+        retryAfter: response.headers.get('Retry-After') ?? undefined,
+        arrayBuffer: () => response.arrayBuffer(),
+      }
+    })
   })
 
   afterEach(() => {
@@ -510,7 +522,9 @@ describe('PortalOpenApiClient', () => {
         return jsonResponse({ ...invitation(invitationId, 'NOT_REQUESTED'), invitationToken: 'must-not-leak' }, 201)
       }
       if (path.includes('/invitations/')) return jsonResponse(invitation(invitationId))
-      if (path.endsWith('/members') && init?.method === 'GET') return jsonResponse({ content: [member(membershipId)], page: page() })
+      if (path.endsWith('/members') && init?.method === 'GET') {
+        return jsonResponse({ content: [member(membershipId)], page: { size: 10, number: 1, totalElements: 11, totalPages: 2 } })
+      }
       if (path.includes('/members/')) return jsonResponse(member(membershipId))
       if (path === '/open/v1/organizations' && init?.method === 'GET') return jsonResponse({ content: [organization(id)], page: page() })
       return jsonResponse(organization(id), 200, { ETag: '"7"' })
@@ -642,7 +656,9 @@ describe('PortalOpenApiClient', () => {
 
     it('leaves recovery from a stale role update to the caller reading the same membership', async () => {
       request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_MEMBERS_WRITE_SCOPE))
-        .mockResolvedValueOnce(jsonResponse({ error: 'CONFLICT' }, 409))
+        .mockResolvedValueOnce(jsonResponse({
+          status: 409, error: 'CONFLICT', message: 'Stale version', timestamp: '2026-12-28T00:00:00Z', details: {},
+        }, 409))
         .mockResolvedValueOnce(tokenResponse(ORGANIZATION_MEMBERS_READ_SCOPE))
         .mockResolvedValueOnce(jsonResponse(member(membershipId)))
         .mockResolvedValueOnce(jsonResponse({ ...member(membershipId), role: 'MEMBER', version: 3 }))
@@ -772,7 +788,7 @@ function jsonResponse(body: unknown, status = 200, headers: HeadersInit = {}): R
 }
 
 function tokenResponse(scope: string): Response {
-  return jsonResponse({ access_token: `${scope}-token`, token_type: 'Bearer', expires_in: 3600, scope })
+  return jsonResponse({ access_token: scope.replace(/:/g, '-') + '-token', token_type: 'Bearer', expires_in: 3600, scope })
 }
 
 function page(): { size: number; number: number; totalElements: number; totalPages: number } {
@@ -800,5 +816,9 @@ function invitation(id: string, deliveryStatus = 'SENT') {
 }
 
 function member(membershipId: string): Record<string, unknown> {
-  return { membershipId, userId: '423e4567-e89b-42d3-a456-426614174000', email: 'member@example.test', displayName: 'Member', role: 'ADMIN', joinedAt: '2026-07-12T00:00:00Z', updatedAt: '2026-07-12T00:00:00Z', version: 2 }
+  return {
+    membershipId, userId: '423e4567-e89b-42d3-a456-426614174000', userStatus: 'ACTIVE',
+    email: 'member@example.test', displayName: 'Member', role: 'ADMIN',
+    joinedAt: '2026-07-12T00:00:00Z', updatedAt: '2026-07-12T00:00:00Z', version: 2,
+  }
 }

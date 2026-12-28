@@ -159,7 +159,29 @@ async function promote(client: PortalOpenApiClient, orgId: string, membershipId:
     ifMatch: `"${member.version}"`,
   })
 }
+
+async function findMember(client: PortalOpenApiClient, orgId: string, userId: string) {
+  const member = await client.getMembershipByUser(orgId, userId)
+  if (member === null) return null
+  return { membershipId: member.membershipId, status: member.userStatus, name: member.displayName }
+}
+
+async function suspendedMembers(client: PortalOpenApiClient, orgId: string, search: string) {
+  return client.listOrganizationMembers(orgId, { search, userStatus: 'SUSPENDED', page: 0, size: 20 })
+}
 ```
+
+Use either `search` or a UUID `userId` on the member list. Combine either with `userStatus`
+(`ACTIVE`, `PENDING`, `SUSPENDED` or `DEACTIVATED`). Omitting the status includes all four.
+`getMembershipByUser` requests page 0 with size 2 once. It returns `null` for a valid empty
+result. An invisible organization raises a 404. Transport failures, malformed pages and
+inconsistent matches reject the call. Check `PortalOpenApiError.status` and `code`, or catch
+`PortalOpenApiTokenError` for credential failures.
+
+Use a Portal version that returns `userStatus` on every member list item, detail and role update.
+All three include `email` and `displayName`, each of which can be `null`. Missing fields raise
+`invalid_organization_response`. Use the current `membershipId` for details and role changes.
+After a user leaves and rejoins, look up the new membership before acting.
 
 `client.listOrganizations({ sort: 'name', direction: 'ASC' })` requests ascending name order.
 Choose one of `createdAt`, `updatedAt`, `name` or `slug`. Directions accept `ASC`, `DESC`, `asc` or

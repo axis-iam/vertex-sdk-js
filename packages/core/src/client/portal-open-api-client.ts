@@ -1,8 +1,10 @@
+import { isInstant } from './authorization-error.js'
+import { exactRecord } from './iam-client.js'
 import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
 import type { DirectoryRequest } from './user-directory-transport.js'
 import { checkDirectoryEndpoint, directoryRequest, directoryToken, USERS_READ_SCOPE } from './user-directory-http.js'
-import { directoryId, directoryIds, directorySearch, parseUserBatch, parseUserPage, parseUserSummary } from './user-directory.js'
-import type { UserBatchGetResponse, UserDirectoryRequestOptions, UserPage, UserSearchOptions, UserSummary } from './user-directory.js'
+import { directoryId, directoryIds, directorySearch, isUserStatus, parseUserBatch, parseUserPage, parseUserSummary } from './user-directory.js'
+import type { UserBatchGetResponse, UserDirectoryRequestOptions, UserPage, UserSearchOptions, UserStatus, UserSummary } from './user-directory.js'
 
 export { PortalOpenApiError, PortalOpenApiTokenError, USERS_READ_SCOPE }
 
@@ -246,8 +248,9 @@ export interface OrganizationInvitationPage {
 export interface OrganizationMember {
   membershipId: string
   userId: string
-  email: string
-  displayName: string
+  userStatus: UserStatus
+  email: string | null
+  displayName: string | null
   role: OrganizationMemberRole
   joinedAt: string
   updatedAt: string
@@ -255,7 +258,10 @@ export interface OrganizationMember {
 }
 
 export interface OrganizationMemberListOptions {
+  /** Mutually exclusive with userId. */
   search?: string
+  userId?: string
+  userStatus?: UserStatus
   page?: number
   size?: number
 }
@@ -591,24 +597,46 @@ export class PortalOpenApiClient {
   }
 
   async listOrganizationMembers(organizationId: string, options: OrganizationMemberListOptions = {}): Promise<OrganizationMemberPage> {
-    return parseOrganizationMemberPage(await this.requestJsonWithScope(
-      'GET', `${organizationPath(organizationId)}/members${organizationMemberQuery(options)}`,
-      ORGANIZATION_MEMBERS_READ_SCOPE,
-    ))
+    const query = organizationMemberQuery(options)
+    const path = organizationPath(organizationId) + '/members' + query.suffix
+    return this.memberRequest(path, body => parseOrganizationMemberPage(body, query))
+  }
+
+  /** Return null only for a valid empty page in a visible organization. */
+  async getMembershipByUser(organizationId: string, userId: string): Promise<OrganizationMember | null> {
+    const { content } = await this.listOrganizationMembers(organizationId, { userId: directoryId(userId), page: 0, size: 2 })
+    return content.length === 0 ? null : content[0]
   }
 
   async getOrganizationMember(organizationId: string, membershipId: string): Promise<OrganizationMember> {
-    return parseOrganizationMember(await this.requestJsonWithScope(
-      'GET', organizationMemberPath(organizationId, membershipId), ORGANIZATION_MEMBERS_READ_SCOPE,
-    ))
+    return this.memberRequest(organizationMemberPath(organizationId, membershipId),
+      body => parseOrganizationMember(body, membershipId))
   }
 
   /** Change a member's role using the quoted version of this membership. */
   async updateOrganizationMemberRole(organizationId: string, membershipId: string, role: OrganizationMemberRole, options: IfMatchOptions): Promise<OrganizationMember> {
-    return parseOrganizationMember(await this.requestJsonWithScope(
-      'PATCH', organizationMemberPath(organizationId, membershipId), ORGANIZATION_MEMBERS_WRITE_SCOPE,
-      { role }, organizationIfMatch(options?.ifMatch),
-    ))
+    const path = organizationMemberPath(organizationId, membershipId)
+    const headers = organizationIfMatch(options?.ifMatch)
+    return this.memberRequest(path, body => {
+      const member = parseOrganizationMember(body, membershipId)
+      if (member.role !== role) throw invalidOrganizationManagementResponse()
+      return member
+    }, { role, headers })
+  }
+
+  private async memberRequest<T>(path: string, decode: (body: unknown) => T,
+    change?: { role: OrganizationMemberRole; headers: Record<string, string> }): Promise<T> {
+    checkDirectoryEndpoint(this.portalEndpoint)
+    const scope = change ? ORGANIZATION_MEMBERS_WRITE_SCOPE : ORGANIZATION_MEMBERS_READ_SCOPE
+    const headers = await this.portalHeaders(scope, change?.headers)
+    headers.Accept = 'application/json'
+    const init: DirectoryRequest = { method: 'GET', headers }
+    if (change) {
+      init.method = 'PATCH'
+      headers['Content-Type'] = 'application/json'
+      init.body = JSON.stringify({ role: change.role })
+    }
+    return directoryRequest('member', this.portalUrl(path), init, this.timeoutMs, decode)
   }
 
   /** Remove an Organization member. Last-owner conflicts remain typed Portal errors. */
@@ -842,9 +870,9 @@ export class PortalOpenApiClient {
       },
       body: body.toString(),
     }
-    if (scope === USERS_READ_SCOPE) {
+    if (scope === USERS_READ_SCOPE || scope === ORGANIZATION_MEMBERS_READ_SCOPE || scope === ORGANIZATION_MEMBERS_WRITE_SCOPE) {
       checkDirectoryEndpoint(this.issuer)
-      const token = await directoryRequest('token', url, { ...init, signal }, this.timeoutMs, directoryToken)
+      const token = await directoryRequest('token', url, { ...init, signal }, this.timeoutMs, value => directoryToken(value, scope))
       return this.expiringToken(scope, token.accessToken, token.expiresIn)
     }
 
@@ -981,13 +1009,21 @@ function organizationInvitationQuery(options: OrganizationInvitationListOptions)
   return query ? `?${query}` : ''
 }
 
-function organizationMemberQuery(options: OrganizationMemberListOptions): string {
+function organizationMemberQuery(options: OrganizationMemberListOptions) {
+  const { search, userId: rawId, userStatus, page, size } = options
+  const userId = rawId === undefined ? undefined : directoryId(rawId)
+  if ((search !== undefined && (typeof search !== 'string' || userId !== undefined)) ||
+      (userStatus !== undefined && !isUserStatus(userStatus))) {
+    throw new PortalOpenApiError('Invalid organization member filters', 0, 'invalid_organization_query')
+  }
   const params = new URLSearchParams()
-  if (options.search !== undefined) params.set('search', options.search)
-  if (options.page !== undefined) params.set('page', String(options.page))
-  if (options.size !== undefined) params.set('size', String(options.size))
+  if (search !== undefined) params.set('search', search)
+  if (userId !== undefined) params.set('userId', userId)
+  if (userStatus !== undefined) params.set('userStatus', userStatus)
+  if (page !== undefined) params.set('page', String(page))
+  if (size !== undefined) params.set('size', String(size))
   const query = params.toString()
-  return query ? `?${query}` : ''
+  return { suffix: query ? '?' + query : '', userId, userStatus, number: page ?? 0, size: size ?? 20 }
 }
 
 function organizationSortValue(key: string, input: unknown, allowed: readonly string[]): string | undefined {
@@ -1234,26 +1270,43 @@ function parseOrganizationInvitationPage(value: unknown): OrganizationInvitation
   return { content: payload.content.map((item) => parseOrganizationInvitation(item)), page: parseOrganizationPageMetadata(payload.page) }
 }
 
-function parseOrganizationMember(value: unknown): OrganizationMember {
-  const payload = organizationManagementRecord(value)
+function parseOrganizationMember(value: unknown, expectedId?: string): OrganizationMember {
+  const payload = exactRecord(value, [
+    'membershipId', 'userId', 'email', 'displayName', 'role', 'joinedAt', 'updatedAt', 'version', 'userStatus',
+  ], 'organization member')
+  const membershipId = organizationManagementString(payload, 'membershipId')
   const role = organizationManagementString(payload, 'role')
-  if (!isOrganizationMemberRole(role)) throw invalidOrganizationManagementResponse()
+  const joinedAt = organizationManagementString(payload, 'joinedAt')
+  const updatedAt = organizationManagementString(payload, 'updatedAt')
+  const { email, displayName, userStatus } = payload
+  if (!isCanonicalUuid(membershipId) || (expectedId !== undefined && membershipId !== expectedId.toLowerCase()) ||
+      !isOrganizationMemberRole(role) || !isUserStatus(userStatus) || !isInstant(joinedAt) || !isInstant(updatedAt) ||
+      (email !== null && typeof email !== 'string') || (displayName !== null && typeof displayName !== 'string')) {
+    throw invalidOrganizationManagementResponse()
+  }
   return {
-    membershipId: organizationManagementString(payload, 'membershipId'),
-    userId: organizationManagementString(payload, 'userId'),
-    email: organizationManagementString(payload, 'email'),
-    displayName: organizationManagementString(payload, 'displayName'),
-    role,
-    joinedAt: organizationManagementString(payload, 'joinedAt'),
-    updatedAt: organizationManagementString(payload, 'updatedAt'),
+    membershipId, userId: directoryId(payload.userId), userStatus, email, displayName, role, joinedAt, updatedAt,
     version: organizationVersion(payload),
   }
 }
 
-function parseOrganizationMemberPage(value: unknown): OrganizationMemberPage {
-  const payload = organizationManagementRecord(value)
-  if (!Array.isArray(payload.content)) throw invalidOrganizationManagementResponse()
-  return { content: payload.content.map((item) => parseOrganizationMember(item)), page: parseOrganizationPageMetadata(payload.page) }
+function parseOrganizationMemberPage(value: unknown, query: ReturnType<typeof organizationMemberQuery>): OrganizationMemberPage {
+  const payload = exactRecord(value, ['content', 'page'], 'member list')
+  const page = parseOrganizationPageMetadata(exactRecord(payload.page, ['size', 'number', 'totalElements', 'totalPages'], 'member page'))
+  const { number, size, totalElements, totalPages } = page
+  if (!Array.isArray(payload.content) || number !== query.number || size !== query.size ||
+      !Number.isSafeInteger(number) || number < 0 || !Number.isSafeInteger(size) || size < 1 || size > 100 ||
+      !Number.isSafeInteger(totalElements) || totalElements < 0 || (query.userId !== undefined && totalElements > 1) ||
+      totalPages !== Math.ceil(totalElements / size) ||
+      payload.content.length !== Math.max(0, Math.min(size, totalElements - number * size))) {
+    throw invalidOrganizationManagementResponse()
+  }
+  const content = payload.content.map((item: unknown) => parseOrganizationMember(item))
+  if (content.some(member => (query.userId !== undefined && member.userId !== query.userId) ||
+      (query.userStatus !== undefined && member.userStatus !== query.userStatus))) {
+    throw invalidOrganizationManagementResponse()
+  }
+  return { content, page }
 }
 
 function parseOrganizationPageMetadata(value: unknown): { size: number; number: number; totalElements: number; totalPages: number } {

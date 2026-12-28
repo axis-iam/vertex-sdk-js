@@ -3,7 +3,7 @@ import { request as httpsRequest } from 'node:https'
 import { arrayBuffer } from 'node:stream/consumers'
 
 export interface DirectoryRequest {
-  method: 'GET' | 'POST'
+  method: 'GET' | 'POST' | 'PATCH'
   headers: Record<string, string>
   body?: string
   signal?: AbortSignal

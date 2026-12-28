@@ -55,7 +55,7 @@ export function directoryIds(values: readonly string[]): string[] {
   return ids
 }
 
-function isStatus(value: unknown): value is UserStatus {
+export function isUserStatus(value: unknown): value is UserStatus {
   return statuses.some(status => status === value)
 }
 
@@ -92,7 +92,7 @@ export function directorySearch(options: UserSearchOptions) {
     if (term) params.set('search', term)
   }
   if (status !== undefined) {
-    if (!isStatus(status)) throw new TypeError('Invalid user status')
+    if (!isUserStatus(status)) throw new TypeError('Invalid user status')
     params.set('status', status)
   }
   if (page !== undefined) params.set('page', String(page))
@@ -108,7 +108,7 @@ function nullableText(value: unknown): value is string | null {
 export function parseUserSummary(value: unknown, expectedId?: string): UserSummary {
   const { id, displayName, username, status } = exactRecord(value, ['id', 'displayName', 'username', 'status'], 'user')
   const userId = directoryId(id)
-  if ((expectedId !== undefined && userId !== expectedId) || !isStatus(status) ||
+  if ((expectedId !== undefined && userId !== expectedId) || !isUserStatus(status) ||
       !nullableText(displayName) || !nullableText(username)) {
     throw new TypeError('Invalid user summary')
   }
