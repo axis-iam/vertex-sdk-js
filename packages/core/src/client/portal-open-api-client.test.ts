@@ -430,7 +430,7 @@ describe('PortalOpenApiClient', () => {
       const path = new URL(url).pathname
       if (path.endsWith('/invitations')) {
         if (init?.method === 'GET') return jsonResponse({ content: [invitation(invitationId)], page: page() })
-        return jsonResponse(invitation(invitationId), 201)
+        return jsonResponse({ ...invitation(invitationId, 'NOT_REQUESTED'), invitationToken: 'must-not-leak' }, 201)
       }
       if (path.includes('/invitations/')) return jsonResponse(invitation(invitationId))
       if (path.endsWith('/members') && init?.method === 'GET') return jsonResponse({ content: [member(membershipId)], page: page() })
@@ -447,6 +447,7 @@ describe('PortalOpenApiClient', () => {
     await client.deleteOrganization(id, { ifMatch: '"8"' })
     await client.listOrganizationInvitations(id, { status: 'PENDING', page: 1, size: 10 })
     const createdInvitation = await client.createOrganizationInvitation(id, { email: 'member@example.test', role: 'ADMIN', sendEmail: false }, { idempotencyKey: 'invite-create-1' })
+    expect(createdInvitation).toEqual(invitation(invitationId, 'NOT_REQUESTED'))
     expect(createdInvitation).not.toHaveProperty('invitationToken')
     await client.getOrganizationInvitation(id, invitationId)
     await client.resendOrganizationInvitation(id, invitationId)
@@ -485,6 +486,82 @@ describe('PortalOpenApiClient', () => {
     expect(requests[4]?.init?.headers).toMatchObject({ 'If-Match': '"8"' })
     expect(requests[6]?.init?.headers).toMatchObject({ 'Idempotency-Key': 'invite-create-1' })
     expect(requests[12]?.init?.headers).toMatchObject({ 'If-Match': '"2"' })
+  })
+
+  describe('organization invitation responses', () => {
+    const orgId = '123e4567-e89b-42d3-a456-426614174000'
+    const id = '223e4567-e89b-42d3-a456-426614174000'
+    const request = vi.fn<typeof fetch>()
+
+    beforeEach(() => {
+      vi.stubGlobal('fetch', request.mockReset())
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it('returns QUEUED on creation and the current delivery outcome on explicit replay', async () => {
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_INVITATIONS_WRITE_SCOPE))
+        .mockResolvedValueOnce(jsonResponse(invitation(id, 'QUEUED'), 201))
+        .mockResolvedValueOnce(jsonResponse(invitation(id, 'AMBIGUOUS'), 201))
+      const client = new PortalOpenApiClient(config)
+      const create = () => client.createOrganizationInvitation(orgId,
+        { email: 'member@example.test', role: 'ADMIN' }, { idempotencyKey: 'create-invitation' })
+
+      await expect(create()).resolves.toEqual(invitation(id, 'QUEUED'))
+      expect(request).toHaveBeenCalledTimes(2)
+      await expect(create()).resolves.toEqual(invitation(id, 'AMBIGUOUS'))
+      expect(request).toHaveBeenCalledTimes(3)
+    })
+
+    it('returns AMBIGUOUS on resend without retrying', async () => {
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_INVITATIONS_WRITE_SCOPE))
+        .mockResolvedValueOnce(jsonResponse(invitation(id, 'AMBIGUOUS')))
+      const client = new PortalOpenApiClient(config)
+      await expect(client.resendOrganizationInvitation(orgId, id)).resolves.toEqual(invitation(id, 'AMBIGUOUS'))
+      expect(request).toHaveBeenCalledTimes(2)
+    })
+
+    it.each(['NOT_REQUESTED', 'QUEUED', 'SENT', 'FAILED', 'AMBIGUOUS'])(
+      'preserves %s on a pending invitation', async (deliveryStatus) => {
+        const response = invitation(id, deliveryStatus)
+        request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_INVITATIONS_READ_SCOPE))
+          .mockResolvedValueOnce(jsonResponse(response))
+        const client = new PortalOpenApiClient(config)
+        await expect(client.getOrganizationInvitation(orgId, id)).resolves.toEqual(response)
+      },
+    )
+
+    it('keeps page order, metadata and lifecycle independent of delivery', async () => {
+      const content = [
+        invitation(id, 'QUEUED'),
+        { ...invitation('323e4567-e89b-42d3-a456-426614174000', 'AMBIGUOUS'), status: 'EXPIRED' },
+        { ...invitation('423e4567-e89b-42d3-a456-426614174000'), status: 'ACCEPTED' },
+      ]
+      const response = { content, page: { size: 3, number: 1, totalElements: 7, totalPages: 3 } }
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_INVITATIONS_READ_SCOPE))
+        .mockResolvedValueOnce(jsonResponse(response))
+      const client = new PortalOpenApiClient(config)
+      await expect(client.listOrganizationInvitations(orgId, { page: 1, size: 3 })).resolves.toEqual(response)
+    })
+
+    it.each([
+      { deliveryStatus: 'PENDING' },
+      { deliveryStatus: undefined },
+      { deliveryStatus: 1 },
+      { status: 'QUEUED' },
+    ])('rejects invalid state %j and recovers on the next read', async (invalid) => {
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_INVITATIONS_READ_SCOPE))
+        .mockResolvedValueOnce(jsonResponse({ ...invitation(id), ...invalid }))
+        .mockResolvedValueOnce(jsonResponse(invitation(id)))
+      const client = new PortalOpenApiClient(config)
+      await expect(client.getOrganizationInvitation(orgId, id)).rejects.toMatchObject({
+        name: 'PortalOpenApiError', status: 0, code: 'invalid_organization_response',
+      })
+      await expect(client.getOrganizationInvitation(orgId, id)).resolves.toEqual(invitation(id))
+      expect(request).toHaveBeenCalledTimes(3)
+    })
   })
 
   it('preserves invitation retry and terminal/member conflict semantics', async () => {
@@ -535,8 +612,11 @@ function organization(id: string): Record<string, unknown> {
   return { id, name: 'Acme', slug: 'acme', version: 7, createdAt: '2026-07-12T00:00:00Z', updatedAt: '2026-07-12T00:00:00Z' }
 }
 
-function invitation(id: string): Record<string, unknown> {
-  return { id, email: 'member@example.test', role: 'ADMIN', status: 'PENDING', deliveryStatus: 'SENT', expiresAt: '2026-07-19T00:00:00Z', createdAt: '2026-07-12T00:00:00Z', updatedAt: '2026-07-12T00:00:00Z', invitationToken: 'must-not-leak' }
+function invitation(id: string, deliveryStatus = 'SENT') {
+  return {
+    id, email: 'member@example.test', role: 'ADMIN', status: 'PENDING', deliveryStatus,
+    expiresAt: '2026-07-19T00:00:00Z', createdAt: '2026-07-12T00:00:00Z', updatedAt: '2026-07-12T00:00:00Z',
+  }
 }
 
 function member(membershipId: string): Record<string, unknown> {

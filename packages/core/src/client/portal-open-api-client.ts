@@ -153,7 +153,8 @@ export interface RegistrationGrantRedemptionPage {
 
 export type OrganizationMemberRole = 'OWNER' | 'ADMIN' | 'MEMBER'
 export type OrganizationInvitationStatus = 'PENDING' | 'ACCEPTED' | 'CANCELLED' | 'EXPIRED'
-export type OrganizationInvitationDeliveryStatus = 'NOT_REQUESTED' | 'SENT' | 'FAILED'
+const INVITATION_DELIVERY_STATUSES = ['NOT_REQUESTED', 'QUEUED', 'SENT', 'FAILED', 'AMBIGUOUS'] as const
+export type OrganizationInvitationDeliveryStatus = typeof INVITATION_DELIVERY_STATUSES[number]
 export type OrganizationSortDirection = 'ASC' | 'DESC'
 
 export interface Organization {
@@ -1200,7 +1201,7 @@ function isOrganizationInvitationStatus(value: string): value is OrganizationInv
 }
 
 function isOrganizationInvitationDeliveryStatus(value: string): value is OrganizationInvitationDeliveryStatus {
-  return value === 'NOT_REQUESTED' || value === 'SENT' || value === 'FAILED'
+  return INVITATION_DELIVERY_STATUSES.some((status) => status === value)
 }
 
 function invalidOrganizationManagementResponse(): PortalOpenApiError {
