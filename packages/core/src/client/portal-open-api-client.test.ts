@@ -440,10 +440,10 @@ describe('PortalOpenApiClient', () => {
     })
 
     const client = new PortalOpenApiClient(config)
-    await client.listOrganizations({ search: 'acme & co', page: 1, size: 10, sort: ['name', 'createdAt'], direction: ['ASC', 'DESC'] })
+    await client.listOrganizations({ search: 'acme & co', page: 1, size: 10, sort: ['name'], direction: ['ASC'] })
     expect((await client.createOrganization({ name: 'Acme', slug: 'acme' }, { idempotencyKey: 'org-create-1' })).etag).toBe('"7"')
-    await client.getOrganization(id)
-    await client.updateOrganization(id, { name: 'Acme Inc.' }, { ifMatch: '"7"' })
+    const current = await client.getOrganization(id)
+    await client.updateOrganization(id, { name: 'Acme Inc.' }, { ifMatch: current.etag })
     await client.deleteOrganization(id, { ifMatch: '"8"' })
     await client.listOrganizationInvitations(id, { status: 'PENDING', page: 1, size: 10 })
     const createdInvitation = await client.createOrganizationInvitation(id, { email: 'member@example.test', role: 'ADMIN', sendEmail: false }, { idempotencyKey: 'invite-create-1' })
@@ -453,8 +453,8 @@ describe('PortalOpenApiClient', () => {
     await client.resendOrganizationInvitation(id, invitationId)
     await client.cancelOrganizationInvitation(id, invitationId)
     await client.listOrganizationMembers(id, { search: 'member', page: 1, size: 10 })
-    await client.getOrganizationMember(id, membershipId)
-    await client.updateOrganizationMemberRole(id, membershipId, 'ADMIN', { ifMatch: '"2"' })
+    const membership = await client.getOrganizationMember(id, membershipId)
+    await client.updateOrganizationMemberRole(id, membershipId, 'ADMIN', { ifMatch: `"${membership.version}"` })
     await client.removeOrganizationMember(id, membershipId)
 
     expect(scopes).toEqual([
@@ -466,7 +466,7 @@ describe('PortalOpenApiClient', () => {
       ORGANIZATION_MEMBERS_WRITE_SCOPE,
     ])
     expect(requests.map(({ url, init }) => [new URL(url).pathname + new URL(url).search, init?.method])).toEqual([
-      ['/open/v1/organizations?search=acme+%26+co&page=1&size=10&sort=name&sort=createdAt&direction=ASC&direction=DESC', 'GET'],
+      ['/open/v1/organizations?search=acme+%26+co&page=1&size=10&sort=name&direction=asc', 'GET'],
       ['/open/v1/organizations', 'POST'],
       [`/open/v1/organizations/${id}`, 'GET'],
       [`/open/v1/organizations/${id}`, 'PATCH'],
@@ -486,6 +486,109 @@ describe('PortalOpenApiClient', () => {
     expect(requests[4]?.init?.headers).toMatchObject({ 'If-Match': '"8"' })
     expect(requests[6]?.init?.headers).toMatchObject({ 'Idempotency-Key': 'invite-create-1' })
     expect(requests[12]?.init?.headers).toMatchObject({ 'If-Match': '"2"' })
+    expect(requests[13]?.init?.headers).not.toHaveProperty('If-Match')
+  })
+
+  describe('organization ordering and conditional writes', () => {
+    const id = '123e4567-e89b-42d3-a456-426614174000'
+    const membershipId = '323e4567-e89b-42d3-a456-426614174000'
+    const request = vi.fn<typeof fetch>()
+
+    beforeEach(() => {
+      vi.stubGlobal('fetch', request.mockReset())
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it('omits empty values, sends one canonical sort and preserves server order', async () => {
+      const result = { content: [organization(membershipId), organization(id)], page: { ...page(), totalElements: 2, totalPages: 1 } }
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATIONS_READ_SCOPE))
+        .mockImplementation(async () => jsonResponse(result))
+      const client = new PortalOpenApiClient(config)
+      await expect(client.listOrganizations()).resolves.toEqual(result)
+      await client.listOrganizations({ sort: [], direction: [] })
+      await client.listOrganizations({ sort: 'slug' })
+      await client.listOrganizations({ direction: 'DESC' })
+      await client.listOrganizations({ sort: 'updatedAt', direction: 'asc' })
+      await client.listOrganizations({ sort: ['createdAt'], direction: ['desc'] })
+      expect(request.mock.calls.slice(1).map(([url]) => new URL(String(url)).search)).toEqual([
+        '', '', '?sort=slug', '?direction=desc', '?sort=updatedAt&direction=asc', '?sort=createdAt&direction=desc',
+      ])
+    })
+
+    it('rejects malformed or multiple values before requesting a token', async () => {
+      const client = new PortalOpenApiClient(config)
+      for (const sort of ['', ' ', 'id', 'name ', 'name,desc', ['name', 'slug'], ['slug', 'slug']]) {
+        await expect(client.listOrganizations({ sort })).rejects.toMatchObject({ status: 0, code: 'invalid_organization_query' })
+      }
+      for (const direction of [['ASC', 'DESC'], ['ASC', 'ASC']] as const) {
+        await expect(client.listOrganizations({ direction })).rejects.toMatchObject({ status: 0, code: 'invalid_organization_query' })
+      }
+      expect(request).not.toHaveBeenCalled()
+    })
+
+    it('rejects invalid strong versions on all conditional writes before requesting a token', async () => {
+      const client = new PortalOpenApiClient(config)
+      const error = { status: 0, code: 'invalid_if_match' }
+      // @ts-expect-error JavaScript callers may omit the required options.
+      await expect(client.updateOrganization(id, { name: 'New' })).rejects.toMatchObject(error)
+      // @ts-expect-error JavaScript callers may omit the required options.
+      await expect(client.updateOrganizationMemberRole(id, membershipId, 'ADMIN')).rejects.toMatchObject(error)
+      await expect(client.updateOrganization(id, { name: 'New' }, {})).rejects.toMatchObject(error)
+      await expect(client.updateOrganizationMemberRole(id, membershipId, 'ADMIN', {})).rejects.toMatchObject(error)
+      for (const ifMatch of ['', '7', 'W/"7"', '"-1"', ' "7"', '"7"\n', '"01"', '"７"', '"9223372036854775808"']) {
+        await expect(client.updateOrganization(id, { name: 'New' }, { ifMatch })).rejects.toMatchObject(error)
+        await expect(client.updateOrganizationMemberRole(id, membershipId, 'ADMIN', { ifMatch })).rejects.toMatchObject(error)
+        await expect(client.deleteOrganization(id, { ifMatch })).rejects.toMatchObject(error)
+      }
+      expect(request).not.toHaveBeenCalled()
+    })
+
+    it('sends exact version strings, surfaces conflicts once and permits headerless archive retries', async () => {
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATIONS_WRITE_SCOPE))
+        .mockResolvedValueOnce(jsonResponse({ error: 'CONFLICT' }, 409))
+        .mockResolvedValueOnce(jsonResponse({ error: 'BAD_REQUEST' }, 400))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      const client = new PortalOpenApiClient(config)
+      const max = '"9223372036854775807"'
+      await expect(client.deleteOrganization(id, { ifMatch: max })).rejects.toMatchObject({ status: 409 })
+      expect(request).toHaveBeenCalledTimes(2)
+      await expect(client.deleteOrganization(id)).rejects.toMatchObject({ status: 400 })
+      await client.deleteOrganization(id, { ifMatch: '"0"' })
+      await client.deleteOrganization(id)
+      expect(request.mock.calls.slice(1).map(([, init]) => new Headers(init?.headers).get('If-Match')))
+        .toEqual([max, null, '"0"', null])
+    })
+
+    it('leaves recovery from a stale role update to the caller reading the same membership', async () => {
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATION_MEMBERS_WRITE_SCOPE))
+        .mockResolvedValueOnce(jsonResponse({ error: 'CONFLICT' }, 409))
+        .mockResolvedValueOnce(tokenResponse(ORGANIZATION_MEMBERS_READ_SCOPE))
+        .mockResolvedValueOnce(jsonResponse(member(membershipId)))
+        .mockResolvedValueOnce(jsonResponse({ ...member(membershipId), role: 'MEMBER', version: 3 }))
+      const client = new PortalOpenApiClient(config)
+      const change = (ifMatch: string) => client.updateOrganizationMemberRole(id, membershipId, 'MEMBER', { ifMatch })
+      await expect(change('"1"')).rejects.toMatchObject({ status: 409, code: 'CONFLICT' })
+      expect(request).toHaveBeenCalledTimes(2)
+      const current = await client.getOrganizationMember(id, membershipId)
+      await expect(change(`"${current.version}"`)).resolves.toMatchObject({ role: 'MEMBER', version: 3 })
+      expect(request).toHaveBeenCalledTimes(5)
+      expect(request.mock.calls[4]?.[1]?.headers).toMatchObject({ 'If-Match': '"2"' })
+    })
+
+    it('rejects mismatched ETags and unsafe membership versions before reuse', async () => {
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATIONS_READ_SCOPE))
+        .mockResolvedValueOnce(jsonResponse(organization(id), 200, { ETag: '"2"' }))
+        .mockResolvedValueOnce(tokenResponse(ORGANIZATION_MEMBERS_READ_SCOPE))
+        .mockResolvedValueOnce(jsonResponse({ ...member(membershipId), version: Number.MAX_SAFE_INTEGER + 1 }))
+      const client = new PortalOpenApiClient(config)
+      const error = { code: 'invalid_organization_response' }
+      await expect(client.getOrganization(id)).rejects.toMatchObject(error)
+      await expect(client.getOrganizationMember(id, membershipId)).rejects.toMatchObject(error)
+    })
   })
 
   describe('organization invitation responses', () => {

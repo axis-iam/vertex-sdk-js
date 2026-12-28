@@ -165,6 +165,8 @@ export type OrganizationInvitationStatus = 'PENDING' | 'ACCEPTED' | 'CANCELLED' 
 const INVITATION_DELIVERY_STATUSES = ['NOT_REQUESTED', 'QUEUED', 'SENT', 'FAILED', 'AMBIGUOUS'] as const
 export type OrganizationInvitationDeliveryStatus = typeof INVITATION_DELIVERY_STATUSES[number]
 export type OrganizationSortDirection = 'ASC' | 'DESC'
+const ORGANIZATION_SORT_DIRECTIONS = ['ASC', 'DESC', 'asc', 'desc'] as const
+type OrganizationSortDirectionInput = typeof ORGANIZATION_SORT_DIRECTIONS[number]
 
 export interface Organization {
   id: string
@@ -176,6 +178,8 @@ export interface Organization {
   /** Present for create/get/update responses when Portal returns an ETag. */
   etag?: string
 }
+
+type TaggedOrganization = Organization & { etag: string }
 
 export interface CreateOrganizationInput {
   name: string
@@ -191,8 +195,10 @@ export interface OrganizationListOptions {
   search?: string
   page?: number
   size?: number
+  /** One of createdAt (default), updatedAt, name or slug. Empty arrays omit the parameter. */
   sort?: string | readonly string[]
-  direction?: OrganizationSortDirection | readonly OrganizationSortDirection[]
+  /** At most one direction. Portal defaults to descending. */
+  direction?: OrganizationSortDirectionInput | readonly OrganizationSortDirectionInput[]
 }
 
 export interface OrganizationPage {
@@ -205,6 +211,7 @@ export interface IdempotencyOptions {
 }
 
 export interface IfMatchOptions {
+  /** Strong quoted version of the target organization or membership. Omit only for an archive retry. */
   ifMatch?: string
 }
 
@@ -522,28 +529,30 @@ export class PortalOpenApiClient {
   }
 
   /** Create an Organization. The Idempotency-Key is sent only when explicitly supplied. */
-  async createOrganization(input: CreateOrganizationInput, options: IdempotencyOptions = {}): Promise<Organization> {
+  async createOrganization(input: CreateOrganizationInput, options: IdempotencyOptions = {}): Promise<TaggedOrganization> {
     return this.requestOrganization(
       'POST', '/open/v1/organizations', ORGANIZATIONS_WRITE_SCOPE, input, idempotencyHeaders(options),
     )
   }
 
   /** Get one Organization scoped to the M2M token's Application. */
-  async getOrganization(organizationId: string): Promise<Organization> {
+  async getOrganization(organizationId: string): Promise<TaggedOrganization> {
     return this.requestOrganization('GET', organizationPath(organizationId), ORGANIZATIONS_READ_SCOPE)
   }
 
-  /** Patch an Organization, optionally enforcing the ETag received from a prior read. */
-  async updateOrganization(organizationId: string, input: UpdateOrganizationInput, options: IfMatchOptions = {}): Promise<Organization> {
+  /** Patch an Organization using its current ETag. */
+  async updateOrganization(organizationId: string, input: UpdateOrganizationInput, options: IfMatchOptions): Promise<TaggedOrganization> {
     return this.requestOrganization(
-      'PATCH', organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE, input, ifMatchHeaders(options),
+      'PATCH', organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE, input, organizationIfMatch(options?.ifMatch),
     )
   }
 
-  /** Delete an Organization, optionally enforcing the ETag received from a prior read. */
+  /** First deletion requires the current ETag. Only an already archived Organization permits a headerless retry. */
   async deleteOrganization(organizationId: string, options: IfMatchOptions = {}): Promise<void> {
+    const { ifMatch } = options
     await this.requestJsonWithScope(
-      'DELETE', organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE, undefined, ifMatchHeaders(options),
+      'DELETE', organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE, undefined,
+      ifMatch === undefined ? undefined : organizationIfMatch(ifMatch),
     )
   }
 
@@ -596,11 +605,11 @@ export class PortalOpenApiClient {
     ))
   }
 
-  /** Change a member's role, optionally enforcing the member version with If-Match. */
-  async updateOrganizationMemberRole(organizationId: string, membershipId: string, role: OrganizationMemberRole, options: IfMatchOptions = {}): Promise<OrganizationMember> {
+  /** Change a member's role using the quoted version of this membership. */
+  async updateOrganizationMemberRole(organizationId: string, membershipId: string, role: OrganizationMemberRole, options: IfMatchOptions): Promise<OrganizationMember> {
     return parseOrganizationMember(await this.requestJsonWithScope(
       'PATCH', organizationMemberPath(organizationId, membershipId), ORGANIZATION_MEMBERS_WRITE_SCOPE,
-      { role }, ifMatchHeaders(options),
+      { role }, organizationIfMatch(options?.ifMatch),
     ))
   }
 
@@ -701,9 +710,13 @@ export class PortalOpenApiClient {
     return this.requestJsonWithScope(method, path, scope, body)
   }
 
-  private async requestOrganization(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<Organization> {
+  private async requestOrganization(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<TaggedOrganization> {
     const response = await this.requestJsonWithScopeResponse<unknown>(method, path, scope, body, extraHeaders)
-    return parseOrganization(response.body, response.etag)
+    const organization = parseOrganization(response.body)
+    if (response.etag !== `"${organization.version}"`) {
+      throw invalidOrganizationManagementResponse()
+    }
+    return { ...organization, etag: response.etag }
   }
 
   private async requestJsonWithScope<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
@@ -919,8 +932,10 @@ function organizationQuery(options: OrganizationListOptions): string {
   if (options.search !== undefined) params.set('search', options.search)
   if (options.page !== undefined) params.set('page', String(options.page))
   if (options.size !== undefined) params.set('size', String(options.size))
-  appendQueryValues(params, 'sort', options.sort)
-  appendQueryValues(params, 'direction', options.direction)
+  const sort = organizationSortValue('sort', options.sort, ['createdAt', 'updatedAt', 'name', 'slug'])
+  const direction = organizationSortValue('direction', options.direction, ORGANIZATION_SORT_DIRECTIONS)
+  if (sort !== undefined) params.set('sort', sort)
+  if (direction !== undefined) params.set('direction', direction.toLowerCase())
   const query = params.toString()
   return query ? `?${query}` : ''
 }
@@ -943,21 +958,29 @@ function organizationMemberQuery(options: OrganizationMemberListOptions): string
   return query ? `?${query}` : ''
 }
 
-function appendQueryValues(params: URLSearchParams, key: string, value: string | readonly string[] | undefined): void {
-  if (value === undefined) return
-  if (typeof value === 'string') {
-    params.append(key, value)
-    return
+function organizationSortValue(key: string, input: unknown, allowed: readonly string[]): string | undefined {
+  if (input === undefined) return undefined
+  const values = Array.isArray(input) ? input : [input]
+  if (values.length === 0) return undefined
+  const value: unknown = values[0]
+  if (values.length !== 1 || typeof value !== 'string' || !allowed.includes(value)) {
+    throw new PortalOpenApiError(
+      `${key} must contain one of ${allowed.join(', ')}`, 0, 'invalid_organization_query',
+    )
   }
-  for (const item of value) params.append(key, item)
+  return value
 }
 
 function idempotencyHeaders(options: IdempotencyOptions): Record<string, string> | undefined {
   return options.idempotencyKey === undefined ? undefined : { 'Idempotency-Key': options.idempotencyKey }
 }
 
-function ifMatchHeaders(options: IfMatchOptions): Record<string, string> | undefined {
-  return options.ifMatch === undefined ? undefined : { 'If-Match': options.ifMatch }
+function organizationIfMatch(value: unknown): Record<string, string> {
+  if (typeof value !== 'string' || !/^"(?:0|[1-9][0-9]{0,18})"$/.test(value) ||
+      BigInt(value.slice(1, -1)) > 9223372036854775807n) {
+    throw new PortalOpenApiError('If-Match must be a strong quoted version from 0 to 9223372036854775807', 0, 'invalid_if_match')
+  }
+  return { 'If-Match': value }
 }
 
 function requiredIfMatchHeaders(ifMatch: string): Record<string, string> {
@@ -1128,16 +1151,22 @@ function isForbiddenResourceHeader(key: string): boolean {
   return ['authorization', 'x-iam-client-id', 'x-application-id', 'x-app-key'].includes(key.toLowerCase())
 }
 
-function parseOrganization(value: unknown, etag?: string): Organization {
+// Never let a rounded JSON number become the precondition for a different version.
+function organizationVersion(payload: Record<string, unknown>): number {
+  const version = organizationManagementNumber(payload, 'version')
+  if (!Number.isSafeInteger(version) || version < 0) throw invalidOrganizationManagementResponse()
+  return version
+}
+
+function parseOrganization(value: unknown): Organization {
   const payload = organizationManagementRecord(value)
   return {
     id: organizationManagementString(payload, 'id'),
     name: organizationManagementString(payload, 'name'),
     slug: organizationManagementString(payload, 'slug'),
-    version: organizationManagementNumber(payload, 'version'),
+    version: organizationVersion(payload),
     createdAt: organizationManagementString(payload, 'createdAt'),
     updatedAt: organizationManagementString(payload, 'updatedAt'),
-    ...(etag === undefined ? {} : { etag }),
   }
 }
 
@@ -1185,7 +1214,7 @@ function parseOrganizationMember(value: unknown): OrganizationMember {
     role,
     joinedAt: organizationManagementString(payload, 'joinedAt'),
     updatedAt: organizationManagementString(payload, 'updatedAt'),
-    version: organizationManagementNumber(payload, 'version'),
+    version: organizationVersion(payload),
   }
 }
 

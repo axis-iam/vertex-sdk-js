@@ -139,6 +139,43 @@ single and batch calls. Transport codes include `request_timeout`, `request_abor
 `transport_error`. The SDK makes no automatic retries. After restoring a revoked grant, call
 `directory.clearTokenCache('users:read')` and explicitly repeat the read.
 
+## Organization management (server only)
+
+Use `PortalOpenApiClient` from `@axis-iam/vertex/server` with the target Application's management
+client. Grant `organizations:read` and `organizations:write` for organization reads and writes,
+and `organization_members:read` and `organization_members:write` for membership operations.
+
+```ts
+import type { PortalOpenApiClient } from '@axis-iam/vertex/server'
+
+async function rename(client: PortalOpenApiClient, orgId: string, name: string) {
+  const org = await client.getOrganization(orgId)
+  return client.updateOrganization(orgId, { name }, { ifMatch: org.etag })
+}
+
+async function promote(client: PortalOpenApiClient, orgId: string, membershipId: string) {
+  const member = await client.getOrganizationMember(orgId, membershipId)
+  return client.updateOrganizationMemberRole(orgId, membershipId, 'ADMIN', {
+    ifMatch: `"${member.version}"`,
+  })
+}
+```
+
+`client.listOrganizations({ sort: 'name', direction: 'ASC' })` requests ascending name order.
+Choose one of `createdAt`, `updatedAt`, `name` or `slug`. Directions accept `ASC`, `DESC`, `asc` or
+`desc` and travel in lowercase. Each option also accepts a single-element array. Omit either
+option or pass an empty array to use its server default (`createdAt` and `desc`).
+
+For the first deletion, call `client.deleteOrganization(org.id, { ifMatch: org.etag })` with
+the current organization. A caller retrying an archive can use `client.deleteOrganization(org.id)`.
+Portal returns 204 for an already archived organization in this Application and 400 for an active
+one without a version. Member removal takes only the organization ID and membership ID.
+
+Pass a strong double-quoted decimal version from 0 through 9223372036854775807 with no leading
+zeros. The SDK sends this string verbatim. Numeric JSON versions must be safe JavaScript integers
+to prevent rounding. On a 409, read the same organization or membership again and decide whether
+to submit a new change. The SDK never retries a write automatically.
+
 ## Registration grant management (server only)
 
 Import `PortalOpenApiClient`, `PortalOpenApiError`, `RegistrationGrantDeliveryInput`, and
