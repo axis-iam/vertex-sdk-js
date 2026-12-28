@@ -1,3 +1,5 @@
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   PORTAL_OPEN_API_READ_SCOPE,
@@ -14,6 +16,81 @@ import {
   PortalOpenApiClient,
   PortalOpenApiError,
 } from '../server.js'
+
+describe('management DELETE responses over HTTP', () => {
+  const id = '123e4567-e89b-42d3-a456-426614174000'
+  const child = '223e4567-e89b-42d3-a456-426614174000'
+  const version = '"7"'
+  const org = 'organizations/' + id
+  const operations: { path: string; run: (client: PortalOpenApiClient) => Promise<void> }[] = [
+    { path: org, run: client => client.deleteOrganization(id, { ifMatch: version }) },
+    { path: org + '/invitations/' + child, run: client => client.cancelOrganizationInvitation(id, child) },
+    { path: org + '/members/' + child, run: client => client.removeOrganizationMember(id, child) },
+    { path: 'roles/' + id, run: client => client.deleteRole(id, version) },
+    { path: 'permissions/' + id, run: client => client.deletePermission(id, version) },
+    { path: 'users/' + id + '/roles/' + child, run: client => client.deleteUserRole(id, child, version) },
+  ]
+
+  it.each(operations)('requires the first response to be 204 for $path', async ({ path, run }) => {
+    const expected = 'DELETE /open/v1/' + path
+    const requests: string[] = []
+    let status = 204
+    const server = createServer(async (req, res) => {
+      if (req.url === '/oauth2/token') {
+        let form = ''
+        for await (const part of req) form += part
+        const scope = new URLSearchParams(form).get('scope')
+        return res.end(JSON.stringify({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600, scope }))
+      }
+      req.resume()
+      requests.push(req.method + ' ' + req.url)
+      const first = status
+      status = 204 // Any redirect or transparent replay would now report success.
+      if (first === 307) res.setHeader('Location', '/redirect-target')
+      if (first === 429) res.setHeader('Retry-After', '30')
+      if (first === 503) {
+        res.writeHead(503, { 'Content-Length': '100', Connection: 'close', 'Retry-After': '17' })
+        return res.end('truncated')
+      }
+      res.writeHead(first)
+      if (first === 201 || first === 307) return res.end('{"message":"private-detail"}')
+      if (first === 206) return res.end('invalid JSON')
+      if (first === 429) return res.end('{"error":"RATE_LIMITED","message":"Try later"}')
+      res.end()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try {
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('Expected a TCP listener')
+      const issuer = 'http://127.0.0.1:' + address.port
+      const client = new PortalOpenApiClient({ issuer, portalEndpoint: issuer, clientId: 'test', clientSecret: 'fixture' })
+      for (const code of [200, 201, 202, 206, 302, 307, 409, 421, 429, 503]) {
+        status = code
+        const before = requests.length
+        await expect(run(client)).rejects.toSatisfy((error: unknown) => {
+          expect(error).toBeInstanceOf(PortalOpenApiError)
+          expect(error).toMatchObject({ status: code })
+          if (code < 400) {
+            expect(error).toMatchObject({ details: undefined })
+            expect(String(error)).not.toContain('private-detail')
+          }
+          if (code === 429) expect(error).toMatchObject({ code: 'RATE_LIMITED', message: 'Try later', retryAfter: '30' })
+          if (code === 503) expect(error).toMatchObject({ code: 'HTTP_503', details: undefined, retryAfter: '17' })
+          return true
+        })
+        expect(requests.slice(before)).toEqual([expected])
+        await expect(run(client)).resolves.toBeUndefined()
+        expect(requests.slice(before)).toEqual([expected, expected])
+      }
+    } finally {
+      const closed = once(server, 'close')
+      server.close()
+      server.closeAllConnections()
+      await closed
+    }
+  })
+})
 
 describe('PortalOpenApiClient', () => {
   const config = {

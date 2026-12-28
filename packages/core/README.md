@@ -176,6 +176,14 @@ zeros. The SDK sends this string verbatim. Numeric JSON versions must be safe Ja
 to prevent rounding. On a 409, read the same organization or membership again and decide whether
 to submit a new change. The SDK never retries a write automatically.
 
+## Management deletion responses (server only)
+
+`deleteOrganization`, `cancelOrganizationInvitation`, `removeOrganizationMember`, `deleteRole`,
+`deletePermission` and `deleteUserRole` resolve to `undefined` only when the original DELETE returns
+HTTP 204. The client stops at redirects. Other 2xx responses, including 202 Accepted, raise
+`PortalOpenApiError` with code `invalid_delete_response`. Check `status` and any `retryAfter` hint,
+then read the current state before deciding whether to retry.
+
 ## Registration grant management (server only)
 
 Import `PortalOpenApiClient`, `PortalOpenApiError`, `RegistrationGrantDeliveryInput`, and

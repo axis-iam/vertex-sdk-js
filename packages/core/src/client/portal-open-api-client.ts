@@ -550,8 +550,8 @@ export class PortalOpenApiClient {
   /** First deletion requires the current ETag. Only an already archived Organization permits a headerless retry. */
   async deleteOrganization(organizationId: string, options: IfMatchOptions = {}): Promise<void> {
     const { ifMatch } = options
-    await this.requestJsonWithScope(
-      'DELETE', organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE, undefined,
+    await this.requestDelete(
+      organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE,
       ifMatch === undefined ? undefined : organizationIfMatch(ifMatch),
     )
   }
@@ -587,9 +587,7 @@ export class PortalOpenApiClient {
 
   /** Cancel an invitation. Portal owns terminal-state/idempotency semantics. */
   async cancelOrganizationInvitation(organizationId: string, invitationId: string): Promise<void> {
-    await this.requestJsonWithScope(
-      'DELETE', organizationInvitationPath(organizationId, invitationId), ORGANIZATION_INVITATIONS_WRITE_SCOPE,
-    )
+    await this.requestDelete(organizationInvitationPath(organizationId, invitationId), ORGANIZATION_INVITATIONS_WRITE_SCOPE)
   }
 
   async listOrganizationMembers(organizationId: string, options: OrganizationMemberListOptions = {}): Promise<OrganizationMemberPage> {
@@ -615,9 +613,7 @@ export class PortalOpenApiClient {
 
   /** Remove an Organization member. Last-owner conflicts remain typed Portal errors. */
   async removeOrganizationMember(organizationId: string, membershipId: string): Promise<void> {
-    await this.requestJsonWithScope(
-      'DELETE', organizationMemberPath(organizationId, membershipId), ORGANIZATION_MEMBERS_WRITE_SCOPE,
-    )
+    await this.requestDelete(organizationMemberPath(organizationId, membershipId), ORGANIZATION_MEMBERS_WRITE_SCOPE)
   }
 
   async listRoles(options: AuthorizationPageOptions = {}): Promise<RolePage> {
@@ -639,7 +635,7 @@ export class PortalOpenApiClient {
   }
 
   async deleteRole(roleId: string, ifMatch: string): Promise<void> {
-    await this.requestJsonWithScope('DELETE', authorizationPath('roles', roleId), ROLES_WRITE_SCOPE, undefined, requiredIfMatchHeaders(ifMatch))
+    await this.requestDelete(authorizationPath('roles', roleId), ROLES_WRITE_SCOPE, requiredIfMatchHeaders(ifMatch))
   }
 
   async listPermissions(options: AuthorizationPageOptions = {}): Promise<PermissionPage> {
@@ -662,7 +658,7 @@ export class PortalOpenApiClient {
   }
 
   async deletePermission(permissionId: string, ifMatch: string): Promise<void> {
-    await this.requestJsonWithScope('DELETE', authorizationPath('permissions', permissionId), PERMISSIONS_WRITE_SCOPE, undefined, requiredIfMatchHeaders(ifMatch))
+    await this.requestDelete(authorizationPath('permissions', permissionId), PERMISSIONS_WRITE_SCOPE, requiredIfMatchHeaders(ifMatch))
   }
 
   async listRolePermissions(roleId: string, options: AuthorizationPageOptions = {}): Promise<RolePermissionBindingPage> {
@@ -698,7 +694,8 @@ export class PortalOpenApiClient {
   }
 
   async deleteUserRole(userId: string, assignmentId: string, ifMatch: string): Promise<void> {
-    await this.requestJsonWithScope('DELETE', `${authorizationUserRolePath(userId)}/${authorizationId(assignmentId, 'assignment')}`, USER_ROLES_WRITE_SCOPE, undefined, requiredIfMatchHeaders(ifMatch))
+    const path = `${authorizationUserRolePath(userId)}/${authorizationId(assignmentId, 'assignment')}`
+    await this.requestDelete(path, USER_ROLES_WRITE_SCOPE, requiredIfMatchHeaders(ifMatch))
   }
 
   private async requestAuthorizationObject<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body: unknown, parser: (value: unknown, etag: string) => T, headers?: Record<string, string>): Promise<T> {
@@ -723,12 +720,7 @@ export class PortalOpenApiClient {
     return (await this.requestJsonWithScopeResponse<T>(method, path, scope, body, extraHeaders)).body
   }
 
-  private async requestJsonWithScopeResponse<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<{ body: T; etag?: string }> {
-    const normalizedMethod = method.toUpperCase() as PortalOpenApiMethod
-    if (!SUPPORTED_METHODS.has(normalizedMethod)) {
-      throw new PortalOpenApiError(`Unsupported Portal Open API method: ${method}`, 0, 'invalid_portal_method', { method })
-    }
-    const url = this.portalUrl(path)
+  private async portalHeaders(scope: PortalOpenApiScope, extraHeaders?: Record<string, string>): Promise<Record<string, string>> {
     const token = await this.getMachineToken(scope)
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token.accessToken}`,
@@ -739,6 +731,46 @@ export class PortalOpenApiClient {
       }
       headers[key] = value
     }
+    return headers
+  }
+
+  private async requestDelete(path: string, scope: PortalOpenApiScope, extraHeaders?: Record<string, string>): Promise<void> {
+    const url = this.portalUrl(path)
+    const headers = await this.portalHeaders(scope, extraHeaders)
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'DELETE', headers, redirect: 'manual',
+      // An empty one-shot stream keeps the wire body empty and prevents Node fetch replaying a 421.
+      body: new Blob().stream(),
+      duplex: 'half',
+    }
+    await this.withTimeout(async signal => {
+      const response = await fetch(url, { ...init, signal })
+      if (response.status !== 204) throw await this.deleteError(response)
+    })
+  }
+
+  private async deleteError(response: Response): Promise<PortalOpenApiError> {
+    try {
+      if (response.status >= 400) return await this.portalError(response)
+      // A redirect or unexpected success body is not a Portal error envelope.
+      await response.body?.cancel()
+    } catch {
+      // A truncated or timed-out body still leaves a usable HTTP status and retry hint.
+    }
+    return new PortalOpenApiError(
+      `Expected HTTP 204 for Portal deletion, received HTTP ${response.status}`,
+      response.status, response.ok ? 'invalid_delete_response' : `HTTP_${response.status}`,
+      undefined, response.headers.get('Retry-After') ?? undefined,
+    )
+  }
+
+  private async requestJsonWithScopeResponse<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<{ body: T; etag?: string }> {
+    const normalizedMethod = method.toUpperCase() as PortalOpenApiMethod
+    if (!SUPPORTED_METHODS.has(normalizedMethod)) {
+      throw new PortalOpenApiError(`Unsupported Portal Open API method: ${method}`, 0, 'invalid_portal_method', { method })
+    }
+    const url = this.portalUrl(path)
+    const headers = await this.portalHeaders(scope, extraHeaders)
     const init: RequestInit = {
       method: normalizedMethod,
       headers,
@@ -749,7 +781,7 @@ export class PortalOpenApiClient {
       init.body = JSON.stringify(body)
     }
 
-    const response = await this.fetchWithTimeout(url, init)
+    const response = await this.withTimeout(signal => fetch(url, { ...init, signal }))
     if (!response.ok) {
       throw await this.portalError(response)
     }
@@ -816,7 +848,7 @@ export class PortalOpenApiClient {
       return this.expiringToken(scope, token.accessToken, token.expiresIn)
     }
 
-    const response = await this.fetchWithTimeout(url, init)
+    const response = await this.withTimeout(signal => fetch(url, { ...init, signal }))
     const payload = await parseTokenResponse(response)
     if (!response.ok) {
       throw new PortalOpenApiTokenError(
@@ -870,11 +902,11 @@ export class PortalOpenApiClient {
     return `${this.portalEndpoint}${path}`
   }
 
-  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  private async withTimeout<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
     try {
-      return await fetch(url, { ...init, signal: controller.signal })
+      return await request(controller.signal)
     } finally {
       clearTimeout(timer)
     }
