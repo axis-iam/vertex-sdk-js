@@ -60,6 +60,33 @@ describe('HttpPermissionResolver', () => {
     expect(client.resolvePermissions).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a comma-containing role distinct from multiple roles in the same app', async () => {
+    const client = mockClient(['orders:create'])
+    vi.mocked(client.resolvePermissions).mockResolvedValueOnce({ permissions: ['orders:read'] })
+    const resolver = new HttpPermissionResolver(client, { clientId: 'client-1' })
+    const roles = ['b', 'a']
+
+    expect(await resolver.resolve('app-1', ['a,b'])).toEqual(new Set(['orders:read']))
+    expect(await resolver.resolve('app-1', roles)).toEqual(new Set(['orders:create']))
+    expect(roles).toEqual(['b', 'a'])
+    expect(await resolver.resolve('app-1', ['a', 'b'])).toEqual(new Set(['orders:create']))
+    expect(await resolver.resolve('app-1', ['a,b'])).toEqual(new Set(['orders:read']))
+    expect(client.resolvePermissions).toHaveBeenCalledTimes(2)
+    expect(client.resolvePermissions).toHaveBeenNthCalledWith(1, 'client-1', ['a,b'])
+    expect(client.resolvePermissions).toHaveBeenNthCalledWith(2, 'client-1', ['b', 'a'])
+  })
+
+  it('preserves the boundary between app ID and role even when either contains a pipe', async () => {
+    const client = mockClient(['orders:create'])
+    vi.mocked(client.resolvePermissions).mockResolvedValueOnce({ permissions: ['orders:read'] })
+    const resolver = new HttpPermissionResolver(client, { clientId: 'client-1' })
+
+    expect(await resolver.resolve('app', ['team|admin'])).toEqual(new Set(['orders:read']))
+    expect(await resolver.resolve('app|team', ['admin'])).toEqual(new Set(['orders:create']))
+    expect(await resolver.resolve('app', ['team|admin'])).toEqual(new Set(['orders:read']))
+    expect(client.resolvePermissions).toHaveBeenCalledTimes(2)
+  })
+
   it('throws on error when failMode=close (default)', async () => {
     const client = { resolvePermissions: vi.fn().mockRejectedValue(new Error('network')) } as unknown as IamClient
     const resolver = new HttpPermissionResolver(client, { clientId: 'app-1' })

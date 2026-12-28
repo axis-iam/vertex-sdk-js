@@ -23,7 +23,7 @@ export class HttpPermissionResolver implements PermissionResolver {
   async resolve(appId: string, roles: string[]): Promise<Set<string>> {
     if (roles.length === 0) return new Set()
 
-    const key = `${appId}|${[...roles].sort().join(',')}`
+    const key = JSON.stringify([appId, [...roles].sort()])
     const cached = this.cache.get(key)
     if (cached) return cached
 
