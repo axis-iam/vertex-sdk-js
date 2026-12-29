@@ -1,7 +1,8 @@
 import { isInstant } from './authorization-error.js'
 import { exactRecord } from './iam-client.js'
-import { parseOrganizationJson, sendOrganizationRequest } from './organization-http.js'
+import { parseManagementJson, sendOrganizationRequest } from './organization-http.js'
 import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
+import { parseRoleAssignmentPage, roleAssignmentQuery, type RoleAssignmentListOptions, type RoleAssignmentPage } from './role-assignments.js'
 import type { DirectoryRequest } from './user-directory-transport.js'
 import { checkDirectoryEndpoint, directoryRequest, directoryToken, USERS_READ_SCOPE } from './user-directory-http.js'
 import { directoryId, directoryIds, directorySearch, isUserStatus, parseUserBatch, parseUserPage, parseUserSummary } from './user-directory.js'
@@ -26,6 +27,7 @@ export const PERMISSIONS_READ_SCOPE = 'permissions:read'
 export const PERMISSIONS_WRITE_SCOPE = 'permissions:write'
 export const ROLE_PERMISSIONS_READ_SCOPE = 'role_permissions:read'
 export const ROLE_PERMISSIONS_WRITE_SCOPE = 'role_permissions:write'
+export const ROLE_ASSIGNMENTS_READ_SCOPE = 'role_assignments:read'
 export const USER_ROLES_READ_SCOPE = 'user_roles:read'
 export const USER_ROLES_WRITE_SCOPE = 'user_roles:write'
 
@@ -48,6 +50,7 @@ export type PortalOpenApiScope =
   | typeof PERMISSIONS_WRITE_SCOPE
   | typeof ROLE_PERMISSIONS_READ_SCOPE
   | typeof ROLE_PERMISSIONS_WRITE_SCOPE
+  | typeof ROLE_ASSIGNMENTS_READ_SCOPE
   | typeof USER_ROLES_READ_SCOPE
   | typeof USER_ROLES_WRITE_SCOPE
 
@@ -362,6 +365,7 @@ const SUPPORTED_SCOPES = new Set<PortalOpenApiScope>([
   ROLES_READ_SCOPE, ROLES_WRITE_SCOPE,
   PERMISSIONS_READ_SCOPE, PERMISSIONS_WRITE_SCOPE,
   ROLE_PERMISSIONS_READ_SCOPE, ROLE_PERMISSIONS_WRITE_SCOPE,
+  ROLE_ASSIGNMENTS_READ_SCOPE,
   USER_ROLES_READ_SCOPE, USER_ROLES_WRITE_SCOPE,
 ])
 const SUPPORTED_METHODS = new Set<PortalOpenApiMethod>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
@@ -707,6 +711,16 @@ export class PortalOpenApiClient {
     return requireAuthorizationIdentity(result, result.roleId, roleId)
   }
 
+  /** Read one page of assignments in Portal order. Membership and effective access require separate checks. */
+  async listRoleAssignments(roleId: string, options: RoleAssignmentListOptions = {}): Promise<RoleAssignmentPage> {
+    const query = roleAssignmentQuery(roleId, options)
+    checkDirectoryEndpoint(this.portalEndpoint)
+    const token = await this.machineToken(ROLE_ASSIGNMENTS_READ_SCOPE, query.signal)
+    const headers = { Authorization: 'Bearer ' + token.accessToken, Accept: 'application/json' }
+    return directoryRequest('assignment', this.portalUrl(query.path), { method: 'GET', headers, signal: query.signal },
+      this.timeoutMs, body => parseRoleAssignmentPage(body, query))
+  }
+
   async listUserRoles(userId: string, options: AuthorizationPageOptions = {}): Promise<UserRoleAssignmentPage> {
     const page = parseUserRoleAssignmentPage(await this.requestJsonWithScope('GET', `${authorizationUserRolePath(userId)}${authorizationPageQuery(options)}`, USER_ROLES_READ_SCOPE))
     if (page.content.some((assignment) => assignment.userId !== userId)) throw invalidAuthorizationResponse()
@@ -785,7 +799,7 @@ export class PortalOpenApiClient {
       if (status !== (options.status ?? 200)) throw invalidOrganizationManagementResponse()
       try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-        return { body: parseOrganizationJson(text), etag }
+        return { body: parseManagementJson(text), etag }
       } catch {
         throw invalidOrganizationManagementResponse()
       }
@@ -918,7 +932,8 @@ export class PortalOpenApiClient {
       },
       body: body.toString(),
     }
-    if (scope === USERS_READ_SCOPE || scope === ORGANIZATION_MEMBERS_READ_SCOPE || scope === ORGANIZATION_MEMBERS_WRITE_SCOPE) {
+    if (scope === USERS_READ_SCOPE || scope === ROLE_ASSIGNMENTS_READ_SCOPE ||
+        scope === ORGANIZATION_MEMBERS_READ_SCOPE || scope === ORGANIZATION_MEMBERS_WRITE_SCOPE) {
       checkDirectoryEndpoint(this.issuer)
       const token = await directoryRequest('token', url, { ...init, signal }, this.timeoutMs, value => directoryToken(value, scope))
       return this.expiringToken(scope, token.accessToken, token.expiresIn)

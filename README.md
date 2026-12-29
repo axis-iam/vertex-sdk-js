@@ -733,6 +733,18 @@ await iam.updateRole(role.id, { description: 'Support agents' }, role.etag)
 
 Use the exact `roles:read/write`, `permissions:read/write`, `role_permissions:read/write`, and `user_roles:read/write` scope families. These APIs are intentionally absent from root and React/browser exports.
 
+Grant `role_assignments:read` separately to read one page for a role with the server client.
+This call selects assignments for one authorized organization in the same Application.
+
+```ts
+const assignments = await iam.listRoleAssignments(roleId, {
+  assignmentScope: 'ORGANIZATION', organizationId, page: 0, size: 20,
+})
+```
+
+Each row identifies an assignment. Check membership and live user authorization separately.
+For optional labels with `users:read`, see the [single-page batch example](packages/core/README.md#read-role-assignments-server-only).
+
 ```bash
 pnpm install         # Install all dependencies
 pnpm build           # Build all packages

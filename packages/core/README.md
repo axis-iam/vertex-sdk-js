@@ -139,6 +139,49 @@ single and batch calls. Transport codes include `request_timeout`, `request_abor
 `transport_error`. The SDK makes no automatic retries. After restoring a revoked grant, call
 `directory.clearTokenCache('users:read')` and explicitly repeat the read.
 
+## Read role assignments (server only)
+
+Grant the target Application's IAM_MANAGEMENT client `role_assignments:read`. Use the
+`PortalOpenApiClient` from `@axis-iam/vertex/server` shown above. Authorize access to the role
+and requested scope before reading. Omit both filters for all visible assignments, use
+`{ assignmentScope: 'APPLICATION' }` for application rows, or supply an organization UUID
+with `assignmentScope: 'ORGANIZATION'` for that organization alone.
+
+```ts
+import type { PortalOpenApiClient, RoleAssignmentListOptions } from '@axis-iam/vertex/server'
+
+async function assignmentLabels(client: PortalOpenApiClient, roleId: string,
+  options: RoleAssignmentListOptions, canReadUsers: boolean) {
+  const { content, page } = await client.listRoleAssignments(roleId, options)
+  const ids = [...new Set(content.map(row => row.userId))]
+  const users = canReadUsers && ids.length > 0
+    ? (await client.batchGetUsers(ids, { signal: options.signal })).items
+    : []
+  const byId = new Map(users.map(item => [item.userId, item.user]))
+  return {
+    page,
+    content: content.map(row => {
+      const user = byId.get(row.userId)
+      return { ...row, user, label: user?.displayName ?? user?.username ?? row.userId }
+    }),
+  }
+}
+```
+
+Set `canReadUsers` only when the caller may see profiles and the client also has `users:read`.
+The example keeps each assignment ID, including multiple rows for one user. A missing batch
+profile stays `null`. With ID-only display it skips the batch. Directory errors propagate.
+
+Each call returns one `RoleAssignmentPage` ordered by creation time then assignment ID ascending.
+Pages start at 0, default to size 20 and accept 1–100 rows with an offset up to 2,147,483,647.
+Past-end pages retain totals. An invisible role or selected organization raises 404.
+Pass `signal` to cancel. The directory timeout, error and explicit retry rules above apply,
+with `invalid_role_assignment_response` for malformed successes or imprecise counts. After
+restoring a revoked grant, clear `role_assignments:read` from the token cache before retrying.
+
+`conditional` indicates a stored condition. Check membership separately when needed and use
+the acting user's current access token with `authorize` for the actual business decision.
+
 ## Organization management (server only)
 
 Use `PortalOpenApiClient` from `@axis-iam/vertex/server` with the target Application's management

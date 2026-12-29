@@ -1,17 +1,18 @@
 import { isInstant, isRecord } from './authorization-error.js'
 import { parseStrictJSON } from './iam-client.js'
-import { parseOrganizationJson } from './organization-http.js'
+import { parseManagementJson } from './organization-http.js'
 import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
 import { sendDirectoryRequest, type DirectoryRequest, type DirectoryResponse } from './user-directory-transport.js'
 
 export const USERS_READ_SCOPE = 'users:read'
 
-type Target = 'token' | 'portal' | 'member'
+type Target = 'token' | 'portal' | 'member' | 'assignment'
 
 const protocolErrors = {
   token: 'invalid_token_response',
   portal: 'invalid_user_directory_response',
   member: 'invalid_organization_response',
+  assignment: 'invalid_role_assignment_response',
 }
 
 const portalCodes: Record<number, readonly string[]> = {
@@ -51,8 +52,12 @@ function failure(target: Target, code: string, response?: DirectoryResponse) {
   if (code === protocolErrors.member) {
     return new PortalOpenApiError('Invalid organization management response', 0, code)
   }
-  const message = target === 'member' ? 'Organization member request failed' : 'User directory request failed'
-  return new PortalOpenApiError(message, response?.status ?? 0, code, undefined, retry)
+  const messages = {
+    member: 'Organization member request failed',
+    portal: 'User directory request failed',
+    assignment: 'Role assignment request failed',
+  }
+  return new PortalOpenApiError(messages[target], response?.status ?? 0, code, undefined, retry)
 }
 
 export function checkDirectoryEndpoint(endpoint: string): void {
@@ -110,7 +115,7 @@ export async function directoryRequest<T>(target: Target, url: string, init: Dir
   try {
     if (mediaType === 'application/json') {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      const parsed = target === 'member' && success ? parseOrganizationJson(text) : parseStrictJSON(text)
+      const parsed = parseResponse(text, target, success)
       checkDirectoryStrings(parsed)
       body = parsed
     }
@@ -126,6 +131,12 @@ export async function directoryRequest<T>(target: Target, url: string, init: Dir
     if (error instanceof PortalOpenApiTokenError) throw error
     throw failure(target, protocolError, response)
   }
+}
+
+function parseResponse(text: string, target: Target, success: boolean): unknown {
+  if (target === 'assignment') return parseManagementJson(text, 'integerTokens')
+  if (success && (target === 'member' || target === 'token')) return parseManagementJson(text)
+  return parseStrictJSON(text)
 }
 
 export function directoryToken(body: unknown, expectedScope: string) {

@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as transport from './user-directory-transport.js'
 import {
   PortalOpenApiClient, ROLES_READ_SCOPE, ROLES_WRITE_SCOPE, PERMISSIONS_READ_SCOPE,
   PERMISSIONS_WRITE_SCOPE, ROLE_PERMISSIONS_READ_SCOPE, ROLE_PERMISSIONS_WRITE_SCOPE,
-  USER_ROLES_READ_SCOPE, USER_ROLES_WRITE_SCOPE,
+  USER_ROLES_READ_SCOPE, USER_ROLES_WRITE_SCOPE, ROLE_ASSIGNMENTS_READ_SCOPE,
+  type RoleAssignment, type RoleAssignmentListOptions,
 } from '../server.js'
 
 const roleId = '123e4567-e89b-42d3-a456-426614174000'
@@ -139,3 +141,125 @@ describe('authorization management helpers', () => {
 })
 
 function json(body: unknown, status = 200, headers: HeadersInit = {}): Response { return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } }) }
+
+describe('role assignment reads', () => {
+  const org = '01a2bf45-b137-7300-a64a-062ddc872f8c'
+  const path = 'https://portal.test/open/v1/roles/' + roleId + '/assignments'
+  const row: RoleAssignment = {
+    id: assignmentId, userId, roleId, organizationId: null, conditional: false,
+    createdAt: timestamp, updatedAt: '2026-12-29T00:49:07.760880Z',
+  }
+  const local = { ...row, id: '01a2bf45-bab0-75ed-bb7d-525507868992', organizationId: org, conditional: true }
+  const one = { content: [row], page }
+  const grant = { scope: ROLE_ASSIGNMENTS_READ_SCOPE, access_token: 'reader', token_type: 'Bearer', expires_in: 600 }
+  const invalid = { name: 'PortalOpenApiError', code: 'invalid_role_assignment_response', status: 200 }
+  let client: PortalOpenApiClient
+  let token: unknown
+  let response: unknown
+  const calls: { url: string; init: transport.DirectoryRequest }[] = []
+
+  beforeEach(() => {
+    calls.length = 0
+    response = one
+    token = grant
+    client = new PortalOpenApiClient({ issuer: 'https://auth.test', portalEndpoint: 'https://portal.test',
+      clientId: 'example', clientSecret: 'fixture' })
+    vi.spyOn(transport, 'sendDirectoryRequest').mockImplementation(async (url, init) => {
+      calls.push({ url, init })
+      const body = url.endsWith('/oauth2/token') ? token : response
+      const raw = new Response(typeof body === 'string' ? body : JSON.stringify(body))
+      return { status: 200, contentType: 'application/json', arrayBuffer: () => raw.arrayBuffer() }
+    })
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  it('snapshots filters and keeps distinct assignments for one user with a single exact grant', async () => {
+    response = { content: [local, row], page: { ...page, totalElements: 2 } }
+    await expect(client.listRoleAssignments(roleId.toUpperCase())).resolves.toEqual(response)
+    response = one
+    await expect(client.listRoleAssignments(roleId, { assignmentScope: 'APPLICATION' })).resolves.toEqual(one)
+    const options: RoleAssignmentListOptions = { assignmentScope: 'ORGANIZATION', organizationId: org.toUpperCase(), size: 1 }
+    response = { content: [local], page: { ...page, size: 1 } }
+    const result = client.listRoleAssignments(roleId, options)
+    options.organizationId = userId
+    await expect(result).resolves.toEqual(response)
+    expect(calls.map(call => call.url)).toEqual(['https://auth.test/oauth2/token', path,
+      path + '?assignmentScope=APPLICATION', path + '?assignmentScope=ORGANIZATION&organizationId=' + org + '&size=1'])
+    expect(calls[0].init.body).toBe('grant_type=client_credentials&scope=role_assignments%3Aread')
+    for (const { init } of calls.slice(1)) {
+      expect(init).toMatchObject({ method: 'GET', headers: { Authorization: 'Bearer reader' } })
+      expect(init.body).toBeUndefined()
+    }
+  })
+
+  it('rejects unknown and repeated filters, invalid UUIDs and overflowing offsets before issuance', async () => {
+    for (const options of [null, [], { signal: null }, { sort: 'id' }, { assignmentScope: ['APPLICATION'] }, { page: [1] },
+      { assignmentScope: 'ALL' }, { assignmentScope: 'organization' }, { assignmentScope: null },
+      { organizationId: org }, { assignmentScope: 'APPLICATION', organizationId: null },
+      { assignmentScope: 'ORGANIZATION' }, { assignmentScope: 'ORGANIZATION', organizationId: '1-2-3-4-5' },
+      { page: null }, { page: -1 }, { page: 107374183 }, { page: 21474837, size: 100 },
+      { size: null }, { size: 0 }, { size: 101 }, { size: 1.2 }, { size: '20' }, { size: NaN }]) {
+      await expect(client.listRoleAssignments(roleId, options as RoleAssignmentListOptions)).rejects.toBeInstanceOf(TypeError)
+    }
+    await expect(client.listRoleAssignments(roleId + '/')).rejects.toBeInstanceOf(TypeError)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('binds every row to its role and scope and rejects duplicates and incomplete projections', async () => {
+    for (const field of Object.keys(row)) {
+      response = { content: [{ ...row, [field]: undefined }], page }
+      await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject(invalid)
+    }
+    for (const patch of [{ id: '' }, { roleId: userId }, { userId: 4 }, { organizationId: false },
+      { conditional: 'false' }, { createdAt: '2026-02-30T00:00:00Z' }, { updatedAt: null },
+      { updatedAt: '2026-01-01T00:00:00+08:00' }, { version: 0 }]) {
+      response = { content: [{ ...row, ...patch }], page }
+      await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject(invalid)
+    }
+    response = { content: [row, row], page: { ...page, totalElements: 2 } }
+    await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject(invalid)
+    response = { content: [local], page }
+    await expect(client.listRoleAssignments(roleId, { assignmentScope: 'APPLICATION' })).rejects.toMatchObject(invalid)
+    const query = { assignmentScope: 'ORGANIZATION', organizationId: userId } as const
+    await expect(client.listRoleAssignments(roleId, query)).rejects.toMatchObject(invalid)
+    response = one
+    await expect(client.listRoleAssignments(roleId, query)).rejects.toMatchObject(invalid)
+    await expect(client.listRoleAssignments(roleId)).resolves.toEqual(one)
+  })
+
+  it('checks page identity, exact JSON counts, Spring int saturation and past-end pages', async () => {
+    for (const patch of [{ number: 1 }, { size: 19 }, { totalPages: 2 }, { totalElements: 0 }, { totalElements: 2 }]) {
+      response = { content: [row], page: { ...page, ...patch } }
+      await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject(invalid)
+    }
+    const max = 2_147_483_647
+    response = { content: [], page: { ...page, number: max, size: 1 } }
+    await expect(client.listRoleAssignments(roleId, { page: max, size: 1 })).resolves.toEqual(response)
+    for (const totalElements of [max, max + 1, Number.MAX_SAFE_INTEGER]) {
+      const counts = { ...page, size: 1, totalElements }
+      response = { content: [row], page: { ...counts, totalPages: max - 1 } }
+      await expect(client.listRoleAssignments(roleId, { size: 1 })).rejects.toMatchObject(invalid)
+      response = { content: [row], page: { ...counts, totalPages: max } }
+      await expect(client.listRoleAssignments(roleId, { size: 1 })).resolves.toEqual(response)
+    }
+    const raw = JSON.stringify(response)
+    for (const count of ['9007199254740992', '9007199254740990.9', '9007199254740991.0']) {
+      response = raw.replace('9007199254740991', count)
+      await expect(client.listRoleAssignments(roleId, { size: 1 })).rejects.toMatchObject(invalid)
+    }
+    response = JSON.stringify(one).replace('"number":0', '"number":1e-400')
+    await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject(invalid)
+  })
+
+  it('never caches a missing, adjacent or combined scope or rounded lifetime', async () => {
+    for (const scope of [undefined, USER_ROLES_READ_SCOPE, 'role_assignments:read users:read']) {
+      token = { ...grant, scope }
+      await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject({ name: 'PortalOpenApiTokenError', code: 'invalid_scope' })
+    }
+    token = JSON.stringify(grant).replace('600', '600.0000000000000001')
+    await expect(client.listRoleAssignments(roleId)).rejects.toMatchObject({ code: 'invalid_token_response' })
+    expect(calls.map(call => call.url)).toEqual(Array(4).fill('https://auth.test/oauth2/token'))
+    token = grant
+    await expect(client.listRoleAssignments(roleId)).resolves.toEqual(one)
+  })
+})

@@ -11,10 +11,12 @@ interface OrganizationResponse extends DirectoryResponse {
 // JSON.parse can round a fraction to a safe integer (including zero). All numeric
 // fields on these DTOs are required integers. Mark only such lossy tokens invalid,
 // leaving quoted strings, exact integers like 10e-1 and extension fields usable.
-export function parseOrganizationJson(text: string): unknown {
+export function parseManagementJson(text: string, mode: 'exact' | 'integerTokens' = 'exact'): unknown {
   const parsed = parseStrictJSON(text)
   const checked = text.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token => {
-    if (token.startsWith('"') || !/[.eE]/.test(token) || !Number.isSafeInteger(Number(token))) return token
+    if (token.startsWith('"') || !/[.eE]/.test(token)) return token
+    if (mode === 'integerTokens') throw new SyntaxError('Expected a JSON integer')
+    if (!Number.isSafeInteger(Number(token))) return token
     const [mantissa, exponent = '0'] = token.split(/[eE]/)
     const [whole, fraction = ''] = mantissa.split('.')
     const places = fraction.length - Number(exponent)

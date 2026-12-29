@@ -97,6 +97,7 @@ export {
   PERMISSIONS_WRITE_SCOPE,
   ROLE_PERMISSIONS_READ_SCOPE,
   ROLE_PERMISSIONS_WRITE_SCOPE,
+  ROLE_ASSIGNMENTS_READ_SCOPE,
   USER_ROLES_READ_SCOPE,
   USER_ROLES_WRITE_SCOPE,
 } from './client/portal-open-api-client.js'
@@ -109,6 +110,7 @@ export type {
   UserBatchItem,
   UserBatchGetResponse,
 } from './client/user-directory.js'
+export type { RoleAssignment, RoleAssignmentListOptions, RoleAssignmentPage } from './client/role-assignments.js'
 export type {
   RequestPasswordResetInput,
   ResetPasswordInput,
