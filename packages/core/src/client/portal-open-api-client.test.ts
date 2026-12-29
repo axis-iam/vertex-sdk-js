@@ -1,6 +1,7 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as organizationHttp from './organization-http.js'
 import * as transport from './user-directory-transport.js'
 import {
   PORTAL_OPEN_API_READ_SCOPE,
@@ -94,6 +95,57 @@ describe('management DELETE responses over HTTP', () => {
   })
 })
 
+it('uses the first organization response and leaves recovery to the caller', async () => {
+  const id = '123e4567-e89b-42d3-a456-426614174000'
+  const child = '223e4567-e89b-42d3-a456-426614174000'
+  const requests: string[] = []
+  let status = 200
+  const server = createServer(async (req, res) => {
+    let data = ''
+    for await (const part of req) data += part
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url === '/oauth2/token') {
+      const scope = new URLSearchParams(data).get('scope')
+      return res.end(JSON.stringify({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600, scope }))
+    }
+    requests.push(req.method + ' ' + req.url)
+    const first = status
+    status = 200
+    if (first === 307) res.setHeader('Location', '/unexpected')
+    if (first === 429) res.setHeader('Retry-After', '17')
+    res.writeHead(first, { ETag: '"7"' })
+    if (first === 429) return res.end('{"error":"ORGANIZATION_INVITATION_RATE_LIMITED"}')
+    res.end(JSON.stringify(req.method === 'POST' ? invitation(child) : organization(id)))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP listener')
+    const issuer = 'http://127.0.0.1:' + address.port
+    const client = new PortalOpenApiClient({ issuer, portalEndpoint: issuer, clientId: 'test', clientSecret: 'fixture' })
+    const read = () => client.getOrganization(id)
+    const update = () => client.updateOrganization(id, { name: 'Acme' }, { ifMatch: '"7"' })
+    const resend = () => client.resendOrganizationInvitation(id, child)
+    for (const run of [read, update, resend]) {
+      for (const code of [307, 421, 429]) {
+        status = code
+        const before = requests.length
+        const expected = code === 429 ? { code: 'ORGANIZATION_INVITATION_RATE_LIMITED', retryAfter: '17' } : {}
+        await expect(run()).rejects.toMatchObject({ name: 'PortalOpenApiError', status: code, ...expected })
+        expect(requests).toHaveLength(before + 1)
+        await expect(run()).resolves.toMatchObject({ id: run === resend ? child : id })
+        expect(requests.slice(before)).toEqual([requests[before], requests[before]])
+      }
+    }
+  } finally {
+    const closed = once(server, 'close')
+    server.close()
+    server.closeAllConnections()
+    await closed
+  }
+})
+
 describe('PortalOpenApiClient', () => {
   const config = {
     issuer: 'https://auth.example.com/',
@@ -105,16 +157,19 @@ describe('PortalOpenApiClient', () => {
 
   beforeEach(() => {
     vi.useRealTimers()
-    // Exercise the same request queue for member and fetch-based management operations.
-    vi.spyOn(transport, 'sendDirectoryRequest').mockImplementation(async (url, init) => {
+    // Keep the same fixture queue for the scoped transports and generic Portal requests.
+    const respond = async (url: string, init: transport.DirectoryRequest) => {
       const response = await fetch(url, init)
       return {
         status: response.status,
+        etag: response.headers.get('ETag') ?? undefined,
         contentType: response.headers.get('Content-Type') ?? undefined,
         retryAfter: response.headers.get('Retry-After') ?? undefined,
         arrayBuffer: () => response.arrayBuffer(),
       }
-    })
+    }
+    vi.spyOn(transport, 'sendDirectoryRequest').mockImplementation(respond)
+    vi.spyOn(organizationHttp, 'sendOrganizationRequest').mockImplementation(respond)
   })
 
   afterEach(() => {
@@ -517,17 +572,18 @@ describe('PortalOpenApiClient', () => {
       requests.push({ url, init })
       if (init?.method === 'DELETE') return new Response(null, { status: 204 })
       const path = new URL(url).pathname
+      const lastPage = { size: 10, number: 1, totalElements: 11, totalPages: 2 }
       if (path.endsWith('/invitations')) {
-        if (init?.method === 'GET') return jsonResponse({ content: [invitation(invitationId)], page: page() })
+        if (init?.method === 'GET') return jsonResponse({ content: [invitation(invitationId)], page: lastPage })
         return jsonResponse({ ...invitation(invitationId, 'NOT_REQUESTED'), invitationToken: 'must-not-leak' }, 201)
       }
       if (path.includes('/invitations/')) return jsonResponse(invitation(invitationId))
       if (path.endsWith('/members') && init?.method === 'GET') {
-        return jsonResponse({ content: [member(membershipId)], page: { size: 10, number: 1, totalElements: 11, totalPages: 2 } })
+        return jsonResponse({ content: [member(membershipId)], page: lastPage })
       }
       if (path.includes('/members/')) return jsonResponse(member(membershipId))
-      if (path === '/open/v1/organizations' && init?.method === 'GET') return jsonResponse({ content: [organization(id)], page: page() })
-      return jsonResponse(organization(id), 200, { ETag: '"7"' })
+      if (path === '/open/v1/organizations' && init?.method === 'GET') return jsonResponse({ content: [organization(id)], page: lastPage })
+      return jsonResponse(organization(id), init?.method === 'POST' ? 201 : 200, { ETag: '"7"' })
     })
 
     const client = new PortalOpenApiClient(config)
@@ -681,6 +737,172 @@ describe('PortalOpenApiClient', () => {
       const error = { code: 'invalid_organization_response' }
       await expect(client.getOrganization(id)).rejects.toMatchObject(error)
       await expect(client.getOrganizationMember(id, membershipId)).rejects.toMatchObject(error)
+    })
+  })
+
+  describe('organization management responses', () => {
+    const id = '123e4567-e89b-42d3-a456-426614174000'
+    const error = { name: 'PortalOpenApiError', status: 0, code: 'invalid_organization_response' }
+    const request = vi.fn<typeof fetch>()
+
+    beforeEach(() => {
+      vi.stubGlobal('fetch', request.mockReset())
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it.each(['organizations', 'invitations'])('binds %s pages to the request, counts and rows', async resource => {
+      const client = new PortalOpenApiClient(config)
+      const orgs = resource === 'organizations'
+      const row = orgs ? organization(id) : invitation(id)
+      const list = (options = {}) => orgs ? client.listOrganizations(options) : client.listOrganizationInvitations(id, options)
+      request.mockResolvedValueOnce(tokenResponse(orgs ? ORGANIZATIONS_READ_SCOPE : ORGANIZATION_INVITATIONS_READ_SCOPE))
+      const one = { content: [row], page: { ...page(), totalElements: 1, totalPages: 1 } }
+      const invalid = [
+        {}, { content: [] }, { page: page() }, { ...one, content: [] }, { ...one, content: [null] },
+        { ...one, content: [{ ...row, id: undefined }] }, { ...one, content: [{ ...row, updatedAt: 'invalid' }] },
+        { content: [row, {}], page: { ...one.page, totalElements: 2 } },
+        ...[{ number: -1 }, { number: 1 }, { number: 0.5 }, { size: 10 }, { size: null }, { size: 20.5 },
+          { totalElements: 0.5 }, { totalElements: -1 }, { totalElements: 1 }, { totalPages: 1 }, { totalPages: '0' },
+          { totalPages: undefined }].map(fields => ({ content: [], page: { ...page(), ...fields } })),
+      ]
+      for (const response of invalid) {
+        request.mockResolvedValueOnce(jsonResponse(response))
+        await expect(list()).rejects.toMatchObject(error)
+      }
+      for (const size of [0, 101]) {
+        request.mockResolvedValueOnce(jsonResponse({ content: [], page: { ...page(), size } }))
+        await expect(list({ size })).rejects.toMatchObject(error)
+      }
+      const large = { content: [row], page: { number: 0, size: 1, totalElements: Number.MAX_SAFE_INTEGER, totalPages: 2_147_483_647 } }
+      request.mockResolvedValueOnce(jsonResponse({ ...large, page: { ...large.page, totalElements: 2 ** 53 } }))
+        .mockResolvedValueOnce(jsonResponse(large))
+      await expect(list({ size: 1 })).rejects.toMatchObject(error)
+      await expect(list({ size: 1 })).resolves.toEqual(large)
+      const last = { content: [row], page: { number: 1, size: 2, totalElements: 3, totalPages: 2 } }
+      const beyond = { content: [], page: { ...last.page, number: 3 } }
+      request.mockResolvedValueOnce(jsonResponse({ content: [], page: page() }))
+        .mockResolvedValueOnce(jsonResponse({ ...last, content: [{ ...row, extra: 1 }], page: { ...last.page, extra: true } }))
+        .mockResolvedValueOnce(jsonResponse(beyond))
+      await expect(list()).resolves.toEqual({ content: [], page: page() })
+      const options = { page: 1, size: 2 }
+      const pending = list(options)
+      options.page = 3
+      await expect(pending).resolves.toEqual(last)
+      await expect(list(options)).resolves.toEqual(beyond)
+      expect(request).toHaveBeenCalledTimes(1 + invalid.length + 7)
+    })
+
+    it.each(['create', 'get', 'patch', 'list'])('uses Java blank rules for organization names on %s', async operation => {
+      const client = new PortalOpenApiClient(config)
+      const write = operation === 'create' || operation === 'patch'
+      const other = organization('223e4567-e89b-42d3-a456-426614174000')
+      const run = () => {
+        if (operation === 'create') return client.createOrganization({ name: 'Acme', slug: 'acme' })
+        if (operation === 'patch') return client.updateOrganization(id, { name: 'Acme' }, { ifMatch: '"6"' })
+        if (operation === 'list') return client.listOrganizations()
+        return client.getOrganization(id)
+      }
+      const respond = (name: unknown) => {
+        const row = { ...organization(id), name }
+        if (operation === 'list') {
+          const result = { content: [other, row], page: { ...page(), totalElements: 2, totalPages: 1 } }
+          request.mockResolvedValueOnce(jsonResponse(result))
+          return result
+        }
+        request.mockResolvedValueOnce(jsonResponse(row, operation === 'create' ? 201 : 200, { ETag: '"7"' }))
+        return { ...row, etag: '"7"' }
+      }
+      request.mockResolvedValueOnce(tokenResponse(write ? ORGANIZATIONS_WRITE_SCOPE : ORGANIZATIONS_READ_SCOPE))
+      const invalid = [undefined, null, false, 0, {}, [], '', ' ', '\u001c', '\t\u001f\u2006\u2008\u3000\n']
+      for (const name of invalid) {
+        respond(name)
+        await expect(run()).rejects.toMatchObject(error)
+      }
+      const valid = ['\u00a0', '\u2007', '\u202f', '\ufeff', '\u00a0\u001c\u2007', ' Team A ']
+      for (const name of valid) {
+        const expected = respond(name)
+        await expect(run()).resolves.toEqual(expected)
+      }
+      expect(request).toHaveBeenCalledTimes(1 + invalid.length + valid.length)
+    })
+
+    it('distinguishes rounded fractions from integer versions and totals on the wire', async () => {
+      const client = new PortalOpenApiClient(config)
+      const row = { ...organization(id), name: 'Acme "1e-500"', version: 0 }
+      const result = { content: [row], page: { ...page(), totalElements: 1, totalPages: 1 } }
+      const raw = JSON.stringify(result)
+      request.mockResolvedValueOnce(tokenResponse(ORGANIZATIONS_READ_SCOPE))
+      for (const body of [raw.replace('"version":0', '"version":1e-500'),
+        raw.replace('"totalElements":1', '"totalElements":1.00000000000000001')]) {
+        request.mockResolvedValueOnce(new Response(body))
+        await expect(client.listOrganizations()).rejects.toMatchObject(error)
+      }
+      const valid = raw.replace('"totalElements":1', '"extra":1e-500,"totalElements":10e-1')
+      request.mockResolvedValueOnce(new Response(valid))
+      await expect(client.listOrganizations()).resolves.toEqual(result)
+    })
+
+    it.each(['detail', 'patch', 'list', 'lookup'])('rejects rounded member numbers on %s and recovers', async operation => {
+      const client = new PortalOpenApiClient(config)
+      const membershipId = '323e4567-e89b-42d3-a456-426614174000'
+      const userId = '423e4567-e89b-42d3-a456-426614174000'
+      const patch = operation === 'patch'
+      const lookup = operation === 'lookup'
+      const paged = lookup || operation === 'list'
+      const row = { ...member(membershipId), userId, version: patch ? 1 : 0, email: null, displayName: null }
+      const metadata = { size: lookup ? 2 : 20, number: 0, totalElements: 1, totalPages: 1 }
+      const response = paged ? { content: [row], page: metadata } : row
+      const raw = JSON.stringify(response)
+      const run = () => {
+        if (patch) return client.updateOrganizationMemberRole(id, membershipId, 'ADMIN', { ifMatch: '"0"' })
+        if (lookup) return client.getMembershipByUser(id, userId)
+        if (paged) return client.listOrganizationMembers(id)
+        return client.getOrganizationMember(id, membershipId)
+      }
+      const invalid = [
+        raw.replace(/"version":[01]/, '"version":1e-500'),
+        raw.replace(/"version":[01]/, '"version":1.00000000000000001'),
+        raw.replace('"email":null', '"email":1e-500'),
+        raw.replace('"displayName":null', '"displayName":1.00000000000000001'),
+        raw.replace('"email":null', '"email":null,"extra":1e-500'),
+      ]
+      if (paged) invalid.push(
+        raw.replace('"number":0', '"number":1e-500'),
+        raw.replace('"totalElements":1', '"totalElements":1.00000000000000001'),
+        raw.replace('"totalPages":1', '"totalPages":0.99999999999999999'),
+      )
+      request.mockResolvedValueOnce(tokenResponse(patch ? ORGANIZATION_MEMBERS_WRITE_SCOPE : ORGANIZATION_MEMBERS_READ_SCOPE))
+      for (const body of invalid) {
+        request.mockResolvedValueOnce(new Response(body, { headers: { 'Content-Type': 'application/json' } }))
+        await expect(run()).rejects.toMatchObject(error)
+      }
+      request.mockResolvedValueOnce(jsonResponse(response))
+      await expect(run()).resolves.toEqual(lookup ? row : response)
+      expect(request).toHaveBeenCalledTimes(invalid.length + 2)
+    })
+
+    it.each(['organization', 'invitation'])('requires a complete 201 %s on create and permits explicit recovery', async resource => {
+      const client = new PortalOpenApiClient(config)
+      const org = resource === 'organization'
+      const row = org ? { ...organization(id), version: 0 } : invitation(id)
+      const create = () => org ? client.createOrganization({ name: 'Acme', slug: 'acme' })
+        : client.createOrganizationInvitation(id, { email: 'member@example.test' })
+      const headers = { 'Content-Type': 'application/json', ETag: '"0"' }
+      request.mockResolvedValueOnce(tokenResponse(org ? ORGANIZATIONS_WRITE_SCOPE : ORGANIZATION_INVITATIONS_WRITE_SCOPE))
+      const invalid = [new Response(null, { status: 204 }), jsonResponse(row, 200, headers), jsonResponse(row, 202, headers),
+        ...['', '  ', 'null', '{', '[]'].map(body => new Response(body, { status: 201, headers })),
+        ...Object.keys(row).flatMap(key => [undefined, null, false].map(value => jsonResponse({ ...row, [key]: value }, 201, headers))),
+      ]
+      for (const response of invalid) {
+        request.mockResolvedValueOnce(response)
+        await expect(create()).rejects.toMatchObject(error)
+      }
+      request.mockResolvedValueOnce(jsonResponse({ ...row, extra: true }, 201, headers))
+      await expect(create()).resolves.toEqual(org ? { ...row, etag: '"0"' } : row)
+      expect(request).toHaveBeenCalledTimes(invalid.length + 2)
     })
   })
 

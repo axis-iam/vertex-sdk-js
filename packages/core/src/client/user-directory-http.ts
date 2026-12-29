@@ -1,5 +1,6 @@
 import { isInstant, isRecord } from './authorization-error.js'
 import { parseStrictJSON } from './iam-client.js'
+import { parseOrganizationJson } from './organization-http.js'
 import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
 import { sendDirectoryRequest, type DirectoryRequest, type DirectoryResponse } from './user-directory-transport.js'
 
@@ -109,7 +110,7 @@ export async function directoryRequest<T>(target: Target, url: string, init: Dir
   try {
     if (mediaType === 'application/json') {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      const parsed = parseStrictJSON(text)
+      const parsed = target === 'member' && success ? parseOrganizationJson(text) : parseStrictJSON(text)
       checkDirectoryStrings(parsed)
       body = parsed
     }
