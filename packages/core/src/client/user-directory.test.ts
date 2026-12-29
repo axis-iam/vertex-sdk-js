@@ -171,6 +171,37 @@ describe('directory search and summary', () => {
     expect(request).toHaveBeenCalledTimes(5)
   })
 
+  it('caps Spring page counts while preserving exact totals and nullable names', async () => {
+    const max = 2_147_483_647
+    const content = [{ ...user, displayName: null }]
+    request.mockResolvedValueOnce(json(token))
+    for (const totalElements of [max, max + 1, Number.MAX_SAFE_INTEGER]) {
+      const metadata = { number: 0, size: 1, totalElements, totalPages: max }
+      for (const totalPages of [max - 1, max + 1]) {
+        request.mockResolvedValueOnce(json({ content, page: { ...metadata, totalPages } }))
+        await expect(client.searchUsers({ size: 1 })).rejects.toMatchObject(protocol)
+      }
+      const expected = { content, page: metadata }
+      request.mockResolvedValueOnce(json(expected))
+      await expect(client.searchUsers({ size: 1 })).resolves.toEqual(expected)
+    }
+    const last = { content, page: { number: max, size: 1, totalElements: max + 1, totalPages: max } }
+    request.mockResolvedValueOnce(json(last))
+    await expect(client.searchUsers({ page: max, size: 1 })).resolves.toEqual(last)
+  })
+
+  it('rejects page numbers and totals rounded to integers by JSON decoding', async () => {
+    request.mockResolvedValueOnce(json(token))
+    const raw = JSON.stringify(result)
+    for (const text of [raw.replace('"number":0', '"number":1e-400'),
+      raw.replace('"totalElements":1', '"totalElements":0.99999999999999999')]) {
+      request.mockResolvedValueOnce(new Response(text, { headers: { 'Content-Type': 'application/json' } }))
+      await expect(client.searchUsers()).rejects.toMatchObject(protocol)
+    }
+    request.mockResolvedValueOnce(json(result))
+    await expect(client.searchUsers()).resolves.toEqual(result)
+  })
+
   it('rejects unsupported filters, malformed Unicode, invalid pagination and IDs before token acquisition', async () => {
     for (const options of [null, [], 'name', { search: '😀'.repeat(129) }, { search: '\ud800' }, { search: 'a\0b' },
       { search: null }, { search: ['a', 'b'] }, { status: 'active' }, { status: null }, { email: 'x' }, { sort: 'id' },

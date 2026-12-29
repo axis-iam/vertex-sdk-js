@@ -3,6 +3,7 @@ import { exactRecord } from './iam-client.js'
 import { parseManagementJson, sendOrganizationRequest } from './organization-http.js'
 import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
 import { parseRoleAssignmentPage, roleAssignmentQuery, type RoleAssignmentListOptions, type RoleAssignmentPage } from './role-assignments.js'
+import { MAX_PAGE_INT, springPageMetadata } from './spring-page.js'
 import type { DirectoryRequest } from './user-directory-transport.js'
 import { checkDirectoryEndpoint, directoryRequest, directoryToken, USERS_READ_SCOPE } from './user-directory-http.js'
 import { directoryId, directoryIds, directorySearch, isUserStatus, parseUserBatch, parseUserPage, parseUserSummary } from './user-directory.js'
@@ -654,7 +655,7 @@ export class PortalOpenApiClient {
   }
 
   async listRoles(options: AuthorizationPageOptions = {}): Promise<RolePage> {
-    return parseRolePage(await this.requestJsonWithScope('GET', `/open/v1/roles${authorizationPageQuery(options)}`, ROLES_READ_SCOPE))
+    return (await this.requestAuthorizationPage('/open/v1/roles', ROLES_READ_SCOPE, options, parseRole)).body
   }
 
   async getRole(roleId: string): Promise<Role> {
@@ -676,7 +677,7 @@ export class PortalOpenApiClient {
   }
 
   async listPermissions(options: AuthorizationPageOptions = {}): Promise<PermissionPage> {
-    return parsePermissionPage(await this.requestJsonWithScope('GET', `/open/v1/permissions${authorizationPageQuery(options)}`, PERMISSIONS_READ_SCOPE))
+    return (await this.requestAuthorizationPage('/open/v1/permissions', PERMISSIONS_READ_SCOPE, options, parsePermission)).body
   }
 
   async getPermission(permissionId: string): Promise<Permission> {
@@ -699,10 +700,12 @@ export class PortalOpenApiClient {
   }
 
   async listRolePermissions(roleId: string, options: AuthorizationPageOptions = {}): Promise<RolePermissionBindingPage> {
-    const response = await this.requestJsonWithScopeResponse<unknown>('GET', `${authorizationPath('roles', roleId)}/permissions${authorizationPageQuery(options)}`, ROLE_PERMISSIONS_READ_SCOPE)
-    const page = parseRolePermissionBindingPage(response.body)
+    const path = authorizationPath('roles', roleId) + '/permissions'
+    const { body: page, etag } = await this.requestAuthorizationPage(
+      path, ROLE_PERMISSIONS_READ_SCOPE, options, parseRolePermissionBinding,
+    )
     if (page.content.some((binding) => binding.roleId !== roleId)) throw invalidAuthorizationResponse()
-    return { ...page, etag: requiredEtag(response.etag) }
+    return { ...page, etag: requiredEtag(etag) }
   }
 
   async replaceRolePermissions(roleId: string, permissionIds: string[], ifMatch: string): Promise<RolePermissionSet> {
@@ -722,7 +725,9 @@ export class PortalOpenApiClient {
   }
 
   async listUserRoles(userId: string, options: AuthorizationPageOptions = {}): Promise<UserRoleAssignmentPage> {
-    const page = parseUserRoleAssignmentPage(await this.requestJsonWithScope('GET', `${authorizationUserRolePath(userId)}${authorizationPageQuery(options)}`, USER_ROLES_READ_SCOPE))
+    const { body: page } = await this.requestAuthorizationPage(
+      authorizationUserRolePath(userId), USER_ROLES_READ_SCOPE, options, parseUserRoleAssignment,
+    )
     if (page.content.some((assignment) => assignment.userId !== userId)) throw invalidAuthorizationResponse()
     return page
   }
@@ -743,6 +748,29 @@ export class PortalOpenApiClient {
   async deleteUserRole(userId: string, assignmentId: string, ifMatch: string): Promise<void> {
     const path = `${authorizationUserRolePath(userId)}/${authorizationId(assignmentId, 'assignment')}`
     await this.requestDelete(path, USER_ROLES_WRITE_SCOPE, requiredIfMatchHeaders(ifMatch))
+  }
+
+  private async requestAuthorizationPage<T>(path: string, scope: PortalOpenApiScope,
+    { page: number = 0, size = 20 }: AuthorizationPageOptions, parseItem: (value: unknown) => T) {
+    if (!Number.isInteger(number) || number < 0 || number > MAX_PAGE_INT ||
+        !Number.isInteger(size) || size < 1 || size > 100) {
+      throw invalidAuthorizationResponse('page must be a non-negative int and size must be between 1 and 100')
+    }
+    const response = await this.requestWithScope('GET', path + '?page=' + number + '&size=' + size, scope)
+    const text = await response.text()
+    if (response.status !== 200) throw invalidAuthorizationResponse()
+    let payload: unknown
+    try {
+      payload = parseManagementJson(text)
+    } catch {
+      throw invalidAuthorizationResponse()
+    }
+    const { content, page } = authorizationRecord(payload)
+    if (!Array.isArray(content)) throw invalidAuthorizationResponse()
+    const metadata = springPageMetadata(authorizationRecord(page), { number, size }, content.length)
+    if (!metadata) throw invalidAuthorizationResponse()
+    const body = { content: content.map(item => parseItem(item)), page: metadata }
+    return { body, etag: response.headers.get('ETag') ?? undefined }
   }
 
   private async requestAuthorizationObject<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body: unknown, parser: (value: unknown, etag: string) => T, headers?: Record<string, string>): Promise<T> {
@@ -854,7 +882,7 @@ export class PortalOpenApiClient {
     )
   }
 
-  private async requestJsonWithScopeResponse<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<{ body: T; etag?: string }> {
+  private async requestWithScope(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<Response> {
     const normalizedMethod = method.toUpperCase() as PortalOpenApiMethod
     if (!SUPPORTED_METHODS.has(normalizedMethod)) {
       throw new PortalOpenApiError(`Unsupported Portal Open API method: ${method}`, 0, 'invalid_portal_method', { method })
@@ -875,7 +903,11 @@ export class PortalOpenApiClient {
     if (!response.ok) {
       throw await this.portalError(response)
     }
+    return response
+  }
 
+  private async requestJsonWithScopeResponse<T>(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<{ body: T; etag?: string }> {
+    const response = await this.requestWithScope(method, path, scope, body, extraHeaders)
     if (response.status === 204) {
       return { body: undefined as T }
     }
@@ -1129,15 +1161,6 @@ function requiredEtag(etag: string | undefined): string {
   return etag
 }
 
-function authorizationPageQuery(options: AuthorizationPageOptions): string {
-  const page = options.page ?? 0
-  const size = options.size ?? 20
-  if (!Number.isInteger(page) || page < 0 || !Number.isInteger(size) || size < 1 || size > 100) {
-    throw invalidAuthorizationResponse('page must be non-negative and size must be between 1 and 100')
-  }
-  return `?page=${page}&size=${size}`
-}
-
 function authorizationId(value: string, resource: string): string {
   if (!isCanonicalUuid(value)) {
     throw new PortalOpenApiError(`${resource} id must be a UUID`, 0, `invalid_${resource}_id`)
@@ -1199,27 +1222,10 @@ function authorizationTimestamp(payload: Record<string, unknown>, field: string)
   return value
 }
 
-function parseAuthorizationPageMetadata(value: unknown, contentLength: number): AuthorizationPageMetadata {
-  const payload = authorizationRecord(value)
-  const page = { size: authorizationNumber(payload, 'size'), number: authorizationNumber(payload, 'number'), totalElements: authorizationNumber(payload, 'totalElements'), totalPages: authorizationNumber(payload, 'totalPages') }
-  const expectedPages = page.size > 0 ? Math.ceil(page.totalElements / page.size) : -1
-  const expectedContent = page.totalElements === 0 ? 0 : Math.min(page.size, page.totalElements - page.number * page.size)
-  if (page.size < 1 || page.size > 100 || contentLength > page.size || contentLength > page.totalElements
-    || page.totalPages !== expectedPages || (page.totalElements === 0 ? page.number !== 0 : page.number >= page.totalPages)
-    || contentLength !== expectedContent) throw invalidAuthorizationResponse()
-  return page
-}
-
 function parseRole(value: unknown, etag = ''): Role {
   const p = authorizationRecord(value)
   if (typeof p.system !== 'boolean') throw invalidAuthorizationResponse()
   return { id: authorizationUuid(p, 'id'), key: authorizationString(p, 'key'), name: authorizationString(p, 'name'), description: authorizationNullableString(p, 'description'), system: p.system, version: authorizationNumber(p, 'version'), createdAt: authorizationTimestamp(p, 'createdAt'), updatedAt: authorizationTimestamp(p, 'updatedAt'), etag }
-}
-
-function parseRolePage(value: unknown): RolePage {
-  const p = authorizationRecord(value)
-  if (!Array.isArray(p.content)) throw invalidAuthorizationResponse()
-  return { content: p.content.map((item) => parseRole(item)), page: parseAuthorizationPageMetadata(p.page, p.content.length) }
 }
 
 function parsePermission(value: unknown, etag = ''): Permission {
@@ -1233,21 +1239,9 @@ function parsePermission(value: unknown, etag = ''): Permission {
   return { id: authorizationUuid(p, 'id'), resource, action, key, name: authorizationString(p, 'name'), description: authorizationNullableString(p, 'description'), source, version: authorizationNumber(p, 'version'), createdAt: authorizationTimestamp(p, 'createdAt'), updatedAt: authorizationTimestamp(p, 'updatedAt'), etag }
 }
 
-function parsePermissionPage(value: unknown): PermissionPage {
-  const p = authorizationRecord(value)
-  if (!Array.isArray(p.content)) throw invalidAuthorizationResponse()
-  return { content: p.content.map((item) => parsePermission(item)), page: parseAuthorizationPageMetadata(p.page, p.content.length) }
-}
-
 function parseRolePermissionBinding(value: unknown): RolePermissionBinding {
   const p = authorizationRecord(value)
   return { roleId: authorizationUuid(p, 'roleId'), permissionId: authorizationUuid(p, 'permissionId'), createdAt: authorizationTimestamp(p, 'createdAt') }
-}
-
-function parseRolePermissionBindingPage(value: unknown): Omit<RolePermissionBindingPage, 'etag'> {
-  const p = authorizationRecord(value)
-  if (!Array.isArray(p.content)) throw invalidAuthorizationResponse()
-  return { content: p.content.map(parseRolePermissionBinding), page: parseAuthorizationPageMetadata(p.page, p.content.length) }
 }
 
 function parseRolePermissionSet(value: unknown, etag: string): RolePermissionSet {
@@ -1261,12 +1255,6 @@ function parseUserRoleAssignment(value: unknown, etag = ''): UserRoleAssignment 
   const organizationId = p.organizationId
   if (organizationId !== null && (typeof organizationId !== 'string' || !isCanonicalUuid(organizationId))) throw invalidAuthorizationResponse()
   return { id: authorizationUuid(p, 'id'), userId: authorizationUuid(p, 'userId'), roleId: authorizationUuid(p, 'roleId'), organizationId, conditionExpression: authorizationNullableString(p, 'conditionExpression'), conditionDescription: authorizationNullableString(p, 'conditionDescription'), version: authorizationNumber(p, 'version'), createdAt: authorizationTimestamp(p, 'createdAt'), updatedAt: authorizationTimestamp(p, 'updatedAt'), etag }
-}
-
-function parseUserRoleAssignmentPage(value: unknown): UserRoleAssignmentPage {
-  const p = authorizationRecord(value)
-  if (!Array.isArray(p.content)) throw invalidAuthorizationResponse()
-  return { content: p.content.map((item) => parseUserRoleAssignment(item)), page: parseAuthorizationPageMetadata(p.page, p.content.length) }
 }
 
 function authorizationUuid(payload: Record<string, unknown>, field: string): string {
@@ -1368,9 +1356,6 @@ function parseOrganizationMemberPage(value: unknown, query: ReturnType<typeof or
   }
   return { content, page }
 }
-
-// Spring PageImpl narrows the rounded-up page count to a Java int.
-const MAX_PAGE_INT = 2_147_483_647
 
 function parseOrganizationPageMetadata(value: unknown, query: ReturnType<typeof organizationPaging>,
   contentLength: number): OrganizationPage['page'] {

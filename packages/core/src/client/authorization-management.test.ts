@@ -4,7 +4,7 @@ import {
   PortalOpenApiClient, ROLES_READ_SCOPE, ROLES_WRITE_SCOPE, PERMISSIONS_READ_SCOPE,
   PERMISSIONS_WRITE_SCOPE, ROLE_PERMISSIONS_READ_SCOPE, ROLE_PERMISSIONS_WRITE_SCOPE,
   USER_ROLES_READ_SCOPE, USER_ROLES_WRITE_SCOPE, ROLE_ASSIGNMENTS_READ_SCOPE,
-  type RoleAssignment, type RoleAssignmentListOptions,
+  type AuthorizationPageOptions, type RoleAssignment, type RoleAssignmentListOptions,
 } from '../server.js'
 
 const roleId = '123e4567-e89b-42d3-a456-426614174000'
@@ -141,6 +141,77 @@ describe('authorization management helpers', () => {
 })
 
 function json(body: unknown, status = 200, headers: HeadersInit = {}): Response { return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } }) }
+
+describe('authorization page responses', () => {
+  const max = 2_147_483_647
+  const invalid = { name: 'PortalOpenApiError', status: 0, code: 'invalid_authorization_response' }
+  const binding = { roleId, permissionId, createdAt: timestamp }
+  let client: PortalOpenApiClient
+  let response: unknown
+
+  beforeEach(() => {
+    client = new PortalOpenApiClient({ issuer: 'https://auth.test', portalEndpoint: 'https://portal.test',
+      clientId: 'example', clientSecret: 'fixture' })
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith('/oauth2/token')) {
+        const scope = new URLSearchParams(String(init?.body)).get('scope')
+        return json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 600, scope })
+      }
+      if (typeof response === 'string') return new Response(response)
+      return json(response, 200, { ETag: '"0"' })
+    }))
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it.each([
+    { name: 'roles', row: role, read: (options: AuthorizationPageOptions) => client.listRoles(options) },
+    { name: 'permissions', row: permission, read: (options: AuthorizationPageOptions) => client.listPermissions(options) },
+    { name: 'bindings', row: binding, read: (options: AuthorizationPageOptions) => client.listRolePermissions(roleId, options) },
+    { name: 'assignments', row: assignment, read: (options: AuthorizationPageOptions) => client.listUserRoles(userId, options) },
+  ])('validates the requested page and Spring counts for $name', async ({ row, read }) => {
+    const content = [row]
+    const capped = { number: 0, size: 1, totalElements: max + 1, totalPages: max }
+    for (const metadata of [
+      { ...capped, totalPages: max - 1 }, { ...capped, totalPages: max + 1 },
+      { ...capped, totalElements: Number.MAX_SAFE_INTEGER + 1 },
+      { size: 1, number: 1, totalElements: 2, totalPages: 2 }, { ...page, size: 2 },
+    ]) {
+      response = { content, page: metadata }
+      await expect(read({ size: 1 })).rejects.toMatchObject(invalid)
+    }
+    for (const totalElements of [max, max + 1, Number.MAX_SAFE_INTEGER]) {
+      response = { content, page: { ...capped, totalElements } }
+      await expect(read({ size: 1 })).resolves.toMatchObject(response)
+    }
+    const last = { number: 1, size: 100, totalElements: 101, totalPages: 2 }
+    response = { content: [], page: last }
+    await expect(read({ page: 1, size: 100 })).rejects.toMatchObject(invalid)
+    response = { content, page: last }
+    const options = { page: 1, size: 100 }
+    const pending = read(options)
+    options.page = 2
+    await expect(pending).resolves.toMatchObject(response)
+    response = { content, page: { ...last, number: 2 } }
+    await expect(read(options)).rejects.toMatchObject(invalid)
+    response = { content: [], page: { ...last, number: 2 } }
+    await expect(read(options)).resolves.toMatchObject(response)
+  })
+
+  it('uses int page bounds and rejects malformed or imprecise metadata before returning rows', async () => {
+    for (const options of [{ page: -1 }, { page: max + 1 }, { size: 0 }, { size: 101 }]) {
+      await expect(client.listRoles(options)).rejects.toMatchObject(invalid)
+    }
+    expect(fetch).not.toHaveBeenCalled()
+    const raw = JSON.stringify({ content: [role], page })
+    for (const text of ['{', raw.replace('"number":0', '"number":1e-400'),
+      raw.replace('"totalElements":1', '"totalElements":0.99999999999999999')]) {
+      response = text
+      await expect(client.listRoles()).rejects.toMatchObject(invalid)
+    }
+    response = { content: [], page: { number: max, size: 100, totalElements: 0, totalPages: 0 } }
+    await expect(client.listRoles({ page: max, size: 100 })).resolves.toEqual(response)
+  })
+})
 
 describe('role assignment reads', () => {
   const org = '01a2bf45-b137-7300-a64a-062ddc872f8c'

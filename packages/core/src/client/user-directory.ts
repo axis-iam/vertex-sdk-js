@@ -1,6 +1,7 @@
 import { isRecord } from './authorization-error.js'
 import { exactRecord } from './iam-client.js'
 import type { AuthorizationPageMetadata } from './portal-open-api-client.js'
+import { MAX_PAGE_INT, springPageMetadata } from './spring-page.js'
 
 const statuses = ['ACTIVE', 'PENDING', 'SUSPENDED', 'DEACTIVATED'] as const
 export type UserStatus = typeof statuses[number]
@@ -79,7 +80,7 @@ export function directorySearch(options: UserSearchOptions) {
   const limit = size === undefined ? 20 : size
   if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 0 ||
       typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
-      number * limit > 2_147_483_647) {
+      number * limit > MAX_PAGE_INT) {
     throw new TypeError('Invalid user search page or size')
   }
   const params = new URLSearchParams()
@@ -117,19 +118,16 @@ export function parseUserSummary(value: unknown, expectedId?: string): UserSumma
 
 export function parseUserPage(value: unknown, query: ReturnType<typeof directorySearch>): UserPage {
   const { content, page } = exactRecord(value, ['content', 'page'], 'user search')
-  const { number, size, totalElements, totalPages } = exactRecord(page, ['number', 'size', 'totalElements', 'totalPages'], 'user page')
-  if (!Array.isArray(content) || number !== query.number || size !== query.size ||
-      typeof totalElements !== 'number' || !Number.isSafeInteger(totalElements) || totalElements < 0 ||
-      totalPages !== Math.ceil(totalElements / size) ||
-      content.length !== Math.max(0, Math.min(size, totalElements - number * size))) {
-    throw new TypeError('Invalid user pagination')
-  }
+  const fields = exactRecord(page, ['number', 'size', 'totalElements', 'totalPages'], 'user page')
+  if (!Array.isArray(content)) throw new TypeError('Invalid user content')
+  const metadata = springPageMetadata(fields, query, content.length)
+  if (!metadata) throw new TypeError('Invalid user pagination')
   const users = content.map((entry: unknown) => parseUserSummary(entry))
   if (new Set(users.map(user => user.id)).size !== users.length ||
       (query.status !== undefined && users.some(user => user.status !== query.status))) {
     throw new TypeError('Inconsistent user search results')
   }
-  return { content: users, page: { number, size, totalElements, totalPages } }
+  return { content: users, page: metadata }
 }
 
 export function parseUserBatch(value: unknown, ids: readonly string[]): UserBatchGetResponse {

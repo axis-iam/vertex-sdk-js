@@ -135,7 +135,7 @@ export async function directoryRequest<T>(target: Target, url: string, init: Dir
 
 function parseResponse(text: string, target: Target, success: boolean): unknown {
   if (target === 'assignment') return parseManagementJson(text, 'integerTokens')
-  if (success && (target === 'member' || target === 'token')) return parseManagementJson(text)
+  if (success) return parseManagementJson(text)
   return parseStrictJSON(text)
 }
 
