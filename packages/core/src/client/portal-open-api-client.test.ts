@@ -711,7 +711,7 @@ describe('PortalOpenApiClient', () => {
     })
 
     const client = new PortalOpenApiClient(config)
-    await client.listOrganizations({ search: 'acme & co', page: 1, size: 10, sort: ['name'], direction: ['ASC'] })
+    await client.listOrganizations({ search: 'acme & co', page: 1, size: 10, sort: 'name', direction: 'asc' })
     expect((await client.createOrganization({ name: 'Acme', slug: 'acme' }, { idempotencyKey: 'org-create-1' })).etag).toBe('"7"')
     const current = await client.getOrganization(id)
     await client.updateOrganization(id, { name: 'Acme Inc.' }, { ifMatch: current.etag })
@@ -773,28 +773,30 @@ describe('PortalOpenApiClient', () => {
       vi.unstubAllGlobals()
     })
 
-    it('omits empty values, sends one canonical sort and preserves server order', async () => {
+    it('omits unspecified fields, sends one canonical sort and preserves server order', async () => {
       const result = { content: [organization(membershipId), organization(id)], page: { ...page(), totalElements: 2, totalPages: 1 } }
       request.mockResolvedValueOnce(tokenResponse(ORGANIZATIONS_READ_SCOPE))
         .mockImplementation(async () => jsonResponse(result))
       const client = new PortalOpenApiClient(config)
       await expect(client.listOrganizations()).resolves.toEqual(result)
-      await client.listOrganizations({ sort: [], direction: [] })
+      await client.listOrganizations({})
       await client.listOrganizations({ sort: 'slug' })
-      await client.listOrganizations({ direction: 'DESC' })
+      await client.listOrganizations({ direction: 'desc' })
       await client.listOrganizations({ sort: 'updatedAt', direction: 'asc' })
-      await client.listOrganizations({ sort: ['createdAt'], direction: ['desc'] })
+      await client.listOrganizations({ sort: 'createdAt', direction: 'desc' })
       expect(request.mock.calls.slice(1).map(([url]) => new URL(String(url)).search)).toEqual([
         '', '', '?sort=slug', '?direction=desc', '?sort=updatedAt&direction=asc', '?sort=createdAt&direction=desc',
       ])
     })
 
-    it('rejects malformed or multiple values before requesting a token', async () => {
+    it('rejects arrays and noncanonical sort values before requesting a token', async () => {
       const client = new PortalOpenApiClient(config)
-      for (const sort of ['', ' ', 'id', 'name ', 'name,desc', ['name', 'slug'], ['slug', 'slug']]) {
+      for (const sort of [[], ['name'], ['name', 'slug'], ['slug', 'slug'], '', ' ', 'id', 'Name', 'name ', 'name,desc', null]) {
+        // @ts-expect-error Exercise invalid JavaScript sort inputs.
         await expect(client.listOrganizations({ sort })).rejects.toMatchObject({ status: 0, code: 'invalid_organization_query' })
       }
-      for (const direction of [['ASC', 'DESC'], ['ASC', 'ASC']] as const) {
+      for (const direction of [[], ['asc'], ['asc', 'desc'], ['asc', 'asc'], 'ASC', 'DESC', 'Asc', '', ' asc', 'desc ', null]) {
+        // @ts-expect-error Exercise invalid JavaScript direction inputs.
         await expect(client.listOrganizations({ direction })).rejects.toMatchObject({ status: 0, code: 'invalid_organization_query' })
       }
       expect(request).not.toHaveBeenCalled()
@@ -807,7 +809,9 @@ describe('PortalOpenApiClient', () => {
       await expect(client.updateOrganization(id, { name: 'New' })).rejects.toMatchObject(error)
       // @ts-expect-error JavaScript callers may omit the required options.
       await expect(client.updateOrganizationMemberRole(id, membershipId, 'ADMIN')).rejects.toMatchObject(error)
+      // @ts-expect-error An organization update requires its current ETag.
       await expect(client.updateOrganization(id, { name: 'New' }, {})).rejects.toMatchObject(error)
+      // @ts-expect-error A role update requires the membership version.
       await expect(client.updateOrganizationMemberRole(id, membershipId, 'ADMIN', {})).rejects.toMatchObject(error)
       for (const ifMatch of ['', '7', 'W/"7"', '"-1"', ' "7"', '"7"\n', '"01"', '"７"', '"9223372036854775808"']) {
         await expect(client.updateOrganization(id, { name: 'New' }, { ifMatch })).rejects.toMatchObject(error)

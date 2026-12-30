@@ -226,10 +226,12 @@ All three include `email` and `displayName`, each of which can be `null`. Missin
 `invalid_organization_response`. Use the current `membershipId` for details and role changes.
 After a user leaves and rejoins, look up the new membership before acting.
 
-`client.listOrganizations({ sort: 'name', direction: 'ASC' })` requests ascending name order.
-Choose one of `createdAt`, `updatedAt`, `name` or `slug`. Directions accept `ASC`, `DESC`, `asc` or
-`desc` and travel in lowercase. Each option also accepts a single-element array. Omit either
-option or pass an empty array to use its server default (`createdAt` and `desc`).
+`client.listOrganizations({ sort: 'name', direction: 'asc' })` requests ascending name order.
+Choose one field (`createdAt`, `updatedAt`, `name` or `slug`) and one lowercase direction (`asc` or
+`desc`). Omit either option to use its server default (`createdAt` and `desc`, respectively).
+
+Both updates require `ifMatch`. Use the organization's `etag` for a profile change and the
+membership's quoted `version` for a role change.
 
 For the first deletion, call `client.deleteOrganization(org.id, { ifMatch: org.etag })` with
 the current organization. A caller retrying an archive can use `client.deleteOrganization(org.id)`.

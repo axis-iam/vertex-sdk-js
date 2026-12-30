@@ -167,9 +167,9 @@ export type OrganizationMemberRole = 'OWNER' | 'ADMIN' | 'MEMBER'
 export type OrganizationInvitationStatus = 'PENDING' | 'ACCEPTED' | 'CANCELLED' | 'EXPIRED'
 const INVITATION_DELIVERY_STATUSES = ['NOT_REQUESTED', 'QUEUED', 'SENT', 'FAILED', 'AMBIGUOUS'] as const
 export type OrganizationInvitationDeliveryStatus = typeof INVITATION_DELIVERY_STATUSES[number]
-export type OrganizationSortDirection = 'ASC' | 'DESC'
-const ORGANIZATION_SORT_DIRECTIONS = ['ASC', 'DESC', 'asc', 'desc'] as const
-type OrganizationSortDirectionInput = typeof ORGANIZATION_SORT_DIRECTIONS[number]
+const ORGANIZATION_SORT_FIELDS = ['createdAt', 'updatedAt', 'name', 'slug'] as const
+const ORGANIZATION_SORT_DIRECTIONS = ['asc', 'desc'] as const
+export type OrganizationSortDirection = typeof ORGANIZATION_SORT_DIRECTIONS[number]
 
 export interface Organization {
   id: string
@@ -198,10 +198,10 @@ export interface OrganizationListOptions {
   search?: string
   page?: number
   size?: number
-  /** One of createdAt (default), updatedAt, name or slug. Empty arrays omit the parameter. */
-  sort?: string | readonly string[]
-  /** At most one direction. Portal defaults to descending. */
-  direction?: OrganizationSortDirectionInput | readonly OrganizationSortDirectionInput[]
+  /** Portal defaults to createdAt. */
+  sort?: typeof ORGANIZATION_SORT_FIELDS[number]
+  /** Portal defaults to desc. */
+  direction?: OrganizationSortDirection
 }
 
 export interface OrganizationPage {
@@ -214,8 +214,8 @@ export interface IdempotencyOptions {
 }
 
 export interface IfMatchOptions {
-  /** Strong quoted version of the target organization or membership. Omit only for an archive retry. */
-  ifMatch?: string
+  /** Strong quoted version of the target organization or membership. */
+  ifMatch: string
 }
 
 export interface OrganizationInvitation {
@@ -534,7 +534,7 @@ export class PortalOpenApiClient {
   }
 
   /** First deletion requires the current ETag. Only an already archived Organization permits a headerless retry. */
-  async deleteOrganization(organizationId: string, options: IfMatchOptions = {}): Promise<void> {
+  async deleteOrganization(organizationId: string, options: Partial<IfMatchOptions> = {}): Promise<void> {
     const { ifMatch } = options
     await this.requestDelete(
       organizationPath(organizationId), ORGANIZATIONS_WRITE_SCOPE,
@@ -1027,10 +1027,8 @@ function organizationQuery(options: OrganizationListOptions) {
   const params = new URLSearchParams()
   if (options.search !== undefined) params.set('search', options.search)
   const paging = organizationPaging(params, options)
-  const sort = organizationSortValue('sort', options.sort, ['createdAt', 'updatedAt', 'name', 'slug'])
-  const direction = organizationSortValue('direction', options.direction, ORGANIZATION_SORT_DIRECTIONS)
-  if (sort !== undefined) params.set('sort', sort)
-  if (direction !== undefined) params.set('direction', direction.toLowerCase())
+  setOrganizationSortParam(params, 'sort', options.sort, ORGANIZATION_SORT_FIELDS)
+  setOrganizationSortParam(params, 'direction', options.direction, ORGANIZATION_SORT_DIRECTIONS)
   return { ...paging, suffix: organizationQuerySuffix(params) }
 }
 
@@ -1067,17 +1065,14 @@ function organizationMemberQuery(options: OrganizationMemberListOptions) {
   return { ...paging, userId, userStatus, suffix: organizationQuerySuffix(params) }
 }
 
-function organizationSortValue(key: string, input: unknown, allowed: readonly string[]): string | undefined {
-  if (input === undefined) return undefined
-  const values = Array.isArray(input) ? input : [input]
-  if (values.length === 0) return undefined
-  const value: unknown = values[0]
-  if (values.length !== 1 || typeof value !== 'string' || !allowed.includes(value)) {
+function setOrganizationSortParam(params: URLSearchParams, key: string, value: unknown, allowed: readonly string[]): void {
+  if (value === undefined) return
+  if (typeof value !== 'string' || !allowed.includes(value)) {
     throw new PortalOpenApiError(
-      `${key} must contain one of ${allowed.join(', ')}`, 0, 'invalid_organization_query',
+      `${key} must be one of ${allowed.join(', ')}`, 0, 'invalid_organization_query',
     )
   }
-  return value
+  params.set(key, value)
 }
 
 function idempotencyHeaders(options: IdempotencyOptions): Record<string, string> | undefined {
