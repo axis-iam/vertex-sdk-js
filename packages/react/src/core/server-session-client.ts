@@ -1,3 +1,4 @@
+import { assertPermissionTarget, normalizePermissionResponse, permissionCheckInput, permissionCheckResponse, PermissionContextError } from './account-permissions'
 import { validateIamConfig } from './iam-config'
 import { AccountSecurityOperations } from './account-security-operations'
 import {
@@ -231,13 +232,14 @@ export class ServerSessionClient {
     return { organizationId: text(v.organizationId), continuation: text(v.continuation), tokenRefreshRequired: boolean(v.tokenRefreshRequired), message: nullable(v.message) }
   }
   async getAccountPermissionSummary(organizationId?: string | null): Promise<T.AccountPermissionSummary> {
-    const v = record(await this.request({ action: 'permissions' }))
-    if (organizationId !== undefined && organizationId !== v.organizationId) throw new IamConfigurationError('Permission context mismatch')
-    return { applicationId: text(v.applicationId), organizationId: nullable(v.organizationId), roles: strings(v.roles), permissions: strings(v.permissions) }
+    assertPermissionTarget(organizationId)
+    const summary = normalizePermissionResponse(await this.request({ action: 'permissions' }))
+    if (organizationId != null && organizationId !== summary.organizationId) throw new PermissionContextError()
+    return summary
   }
   async checkAccountPermission(input: T.AccountPermissionCheckInput): Promise<T.AccountPermissionCheckResponse> {
-    const v = record(await this.request({ action: 'checkPermission', body: input }))
-    return { applicationId: text(v.applicationId), organizationId: nullable(v.organizationId), permission: text(v.permission), allowed: boolean(v.allowed), roles: strings(v.roles) }
+    const body = permissionCheckInput(input)
+    return permissionCheckResponse(await this.request({ action: 'checkPermission', body }), body)
   }
   async changePassword(body: T.ChangePasswordInput) { await this.request({ action: 'changePassword', body, purposeRef: this.consumePurpose('PASSWORD_CHANGE') }) }
   async requestPasswordReset(body: T.RequestPasswordResetInput) {

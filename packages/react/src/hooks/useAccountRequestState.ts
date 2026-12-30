@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { SessionInvalidatedError } from '@axis-iam/vertex'
 import { useIamContext } from '../provider/IamProvider'
 
@@ -9,24 +9,31 @@ interface AccountRequest {
 }
 
 /** Local request ordering layered over the client's existing session generation. */
-export function useAccountRequestState<T>(initialValue: T) {
-  const { client, isAuthenticated, isLoaded } = useIamContext()
+export function useAccountRequestState<T>(initialValue: T, organizationId?: string | null, preserveDraft = false) {
+  const { client, isAuthenticated, isLoaded, user } = useIamContext()
   const generation = client.state.generation
-  const initial = useRef(initialValue)
-  const owner = useMemo(() => ({ active: false, lifetime: 0, requests: new Map<string, number>() }), [client, generation, isAuthenticated])
-  const latest = useRef(owner)
-  latest.current = owner
+  const [reconnection, setReconnection] = useState(0)
+  // A null target follows the principal's organization. Unscoped callers omit the argument.
+  const context = organizationId === undefined ? undefined : user?.authenticationContext
+  const owner = useMemo(() => ({ active: false, lifetime: 0, requests: new Map<string, number>() }),
+    [client, generation, isAuthenticated, user?.id, organizationId, user?.authenticationContext?.applicationId, context?.organizationId, reconnection])
   // A successful logout intentionally changes generation, but still belongs to
   // this mounted client. This lifetime is independent of session replacement.
   const attachment = useMemo(() => ({ active: false, lifetime: 0 }), [client])
   const latestAttachment = useRef(attachment)
   latestAttachment.current = attachment
+  const initial = useRef(initialValue)
   const [result, setResult] = useState({ owner, value: initialValue })
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // Suspense disconnects layout effects but retains the mounted passive subscription.
+    // Recreate data requests on reveal. StrictMode replays the subscription and reads itself.
+    if (owner.lifetime > 0 && attachment.active && !preserveDraft) {
+      setReconnection(current => current + 1)
+    }
     owner.active = true
     return () => { owner.active = false; owner.lifetime += 1 }
-  }, [owner])
+  }, [owner, attachment, preserveDraft])
   useEffect(() => {
     attachment.active = true
     return () => { attachment.active = false; attachment.lifetime += 1 }
@@ -37,7 +44,7 @@ export function useAccountRequestState<T>(initialValue: T) {
     owner.requests.set(operation, sequence)
     const lifetime = owner.lifetime
     const attachedLifetime = attachment.lifetime
-    const isCurrent = () => latest.current === owner && owner.active && owner.lifetime === lifetime &&
+    const isCurrent = () => owner.active && owner.lifetime === lifetime &&
       client.state.generation === generation && owner.requests.get(operation) === sequence
     return {
       isCurrent,
@@ -58,5 +65,5 @@ export function useAccountRequestState<T>(initialValue: T) {
     })
   }, [owner])
 
-  return { client, isAuthenticated, isLoaded, begin, patch, value: result.owner === owner ? result.value : initial.current }
+  return { client, isAuthenticated, isLoaded, context, begin, patch, value: result.owner === owner ? result.value : initial.current }
 }

@@ -220,6 +220,34 @@ describe('OAuthClient account organization onboarding surface', () => {
     expect(fetchMock.mock.calls[5]?.[1]?.body).toBeUndefined()
   })
 
+  it('rejects invalid permission inputs before discovery and validates both successful response bodies', async () => {
+    storeOAuthTokens(client.tokenManager, makeTokenSet())
+    const permission = 'orders:read'
+    for (const bad of [{ permission, orgId: 'B' }, { permission, organizationId: 'A', orgId: 'B' },
+      { permission: 'orders:*' }, { permission: 'read' }, { permission, organizationId: 0 }, null]) {
+      await expect(client.checkAccountPermission(bad as never)).rejects.toThrow('Invalid permission')
+    }
+    await expect(client.getAccountPermissionSummary('')).rejects.toThrow('Invalid permission')
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    fetchMock.mockResolvedValueOnce(Response.json(mockOidcConfig))
+    const summary = { applicationId: 'app', organizationId: null, roles: [], permissions: [] }
+    const check = { applicationId: 'app', organizationId: null, roles: [], permission, allowed: false }
+    for (const bad of [{ roles: undefined }, { roles: [42] }, { applicationId: null }, { organizationId: undefined }]) {
+      fetchMock.mockResolvedValueOnce(Response.json({ ...summary, ...bad }))
+      await expect(client.getAccountPermissionSummary()).rejects.toThrow('malformed')
+      fetchMock.mockResolvedValueOnce(Response.json({ ...check, ...bad }))
+      await expect(client.checkAccountPermission({ permission })).rejects.toThrow('malformed')
+    }
+    for (const allowed of [undefined, 'false', null, 0]) {
+      fetchMock.mockResolvedValueOnce(Response.json({ ...check, allowed }))
+      await expect(client.checkAccountPermission({ permission })).rejects.toThrow('malformed')
+    }
+    fetchMock.mockResolvedValueOnce(Response.json(summary)).mockResolvedValueOnce(Response.json(check))
+    await expect(client.getAccountPermissionSummary(null)).resolves.toEqual(summary)
+    await expect(client.checkAccountPermission({ permission })).resolves.toEqual(check)
+  })
+
   it('checks organization membership locally and remote current-user permissions', async () => {
     const tokens = makeTokenSet()
     storeOAuthTokens(client.tokenManager, tokens)

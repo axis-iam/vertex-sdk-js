@@ -1,3 +1,4 @@
+import { PermissionInvalidations, PermissionObservations } from '../hooks/usePermissionInvalidation'
 import { ServerSessionClient } from '../core/server-session-client'
 import type { AuthClient } from '../core/auth-client'
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react'
@@ -71,6 +72,8 @@ export function IamProvider({ children, locale, localization, colorScheme, appea
     clientRef.current = config.sessionMode === 'server_session' ? new ServerSessionClient(config) : new OAuthClient(config, { startPaused: true })
   }
   const client = clientRef.current
+  const invalidations = useMemo(() => new PermissionObservations(user),
+    [client, client.state.generation, user?.id, user?.authenticationContext.applicationId, user?.authenticationContext.organizationId])
   const [sessionView, setSessionView] = useState(() => client.state.getViewState())
 
   // Listen for token changes
@@ -156,7 +159,9 @@ export function IamProvider({ children, locale, localization, colorScheme, appea
 
   return (
     <IamUiProvider locale={locale} localization={localization} colorScheme={colorScheme} appearance={appearance} darkAppearance={darkAppearance}>
-      <IamContext.Provider value={value}>{children}</IamContext.Provider>
+      <IamContext.Provider value={value}>
+        <PermissionInvalidations.Provider value={invalidations}>{children}</PermissionInvalidations.Provider>
+      </IamContext.Provider>
     </IamUiProvider>
   )
 }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fetchOAuthPermissionSummary, normalizePermissionResponse } from './oauth-permissions-client'
+import { fetchOAuthPermissionSummary } from './oauth-permissions-client'
+import { normalizePermissionResponse } from './account-permissions'
 
 const ISSUER = 'https://auth.example.com'
 
@@ -34,10 +35,10 @@ describe('oauth permissions client', () => {
   })
 
   it('rejects malformed canonical responses', () => {
-    expect(() => normalizePermissionResponse({} as never)).toThrow('IAM permissions response was malformed')
-    expect(() => normalizePermissionResponse({ applicationId: 123, organizationId: null, roles: ['admin'], permissions: [] } as never)).toThrow('IAM permissions response was malformed')
-    expect(() => normalizePermissionResponse({ applicationId: 'app-1', organizationId: 123, roles: ['admin'], permissions: [] } as never)).toThrow('IAM permissions response was malformed')
-    expect(() => normalizePermissionResponse({ applicationId: 'app-1', organizationId: null, roles: 'admin', permissions: [] } as never)).toThrow('IAM permissions response was malformed')
-    expect(() => normalizePermissionResponse({ applicationId: 'app-1', organizationId: null, roles: ['admin'], permissions: ['orders:read', 7] } as never)).toThrow('IAM permissions response was malformed')
+    expect(() => normalizePermissionResponse({})).toThrow('IAM permissions response was malformed')
+    expect(() => normalizePermissionResponse({ applicationId: 123, organizationId: null, roles: ['admin'], permissions: [] })).toThrow('IAM permissions response was malformed')
+    expect(() => normalizePermissionResponse({ applicationId: 'app-1', organizationId: 123, roles: ['admin'], permissions: [] })).toThrow('IAM permissions response was malformed')
+    expect(() => normalizePermissionResponse({ applicationId: 'app-1', organizationId: null, roles: 'admin', permissions: [] })).toThrow('IAM permissions response was malformed')
+    expect(() => normalizePermissionResponse({ applicationId: 'app-1', organizationId: null, roles: ['admin'], permissions: ['orders:read', 7] })).toThrow('IAM permissions response was malformed')
   })
 })

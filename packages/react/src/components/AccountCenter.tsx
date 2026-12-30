@@ -8,6 +8,7 @@ import { ConnectedAccounts } from './ConnectedAccounts'
 import { useIdentityOperations } from '../hooks/useIdentityOperations'
 import { useEffect, useId, useRef, useState } from 'react'
 import type { CSSProperties, KeyboardEvent } from 'react'
+import { AccountError } from './AccountCenterSurface'
 import { AccountPermissionsPanel } from './AccountPermissionsPanel'
 import type { AccountPermissionsPanelProps } from './AccountPermissionsPanel'
 import { AccountProfilePanel } from './AccountProfilePanel'
@@ -117,6 +118,7 @@ export function AccountCenter(props: AccountCenterProps) {
     : section === 'security' ? <AccountSecurityPanel {...props.securityProps} appearance={effectiveAppearance} colorScheme={effectiveColorScheme} darkAppearance={effectiveDarkAppearance} className={embedded(props.securityProps?.className)} />
     : section === 'password' ? <PasswordChangeForm {...passwordProps} {...shared} className={embedded(passwordProps?.className)} />
       : section === 'sessions' ? <AccountSessionsPanel {...sessionsProps} {...shared} className={embedded(sessionsProps?.className)} />
+        : 'orgId' in props ? <AccountError message={l.errorMessage('Invalid permission options')} localization={l} />
         : <AccountPermissionsPanel {...permissionsProps} {...shared} className={embedded(permissionsProps?.className)} organizationId={organizationId} showPermissionChecker={false} />
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented) return

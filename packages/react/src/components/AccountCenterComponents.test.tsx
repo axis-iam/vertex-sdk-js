@@ -1,6 +1,6 @@
 import { managedIdentifiers } from '../core/identity-management-fixtures.test-support'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { createElement, useState } from 'react'
+import { createElement, Suspense, useState } from 'react'
 import { renderToString } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccountPermissionSummary, AccountProfile, AccountSession, OIDCConfiguration } from '../core/types'
@@ -374,6 +374,56 @@ describe('Account Center components', () => {
     fireEvent(window, new Event('resize'))
     expect(document.activeElement).toBe(trigger)
     trigger.remove()
+  })
+
+  it.each([{ orgId: 'other' }, { orgId: 'other', organizationId: 'org-1' }])(
+    'rejects obsolete organization options at the AccountCenter boundary: %o', async invalid => {
+      const fetchMock = setupFetch()
+      const center = (options: object) => <IamProvider {...testProviderProps()}>
+        <AccountCenter open initialSection="permissions" onOpenChange={() => undefined} {...options} />
+      </IamProvider>
+      const { rerender } = render(center({}))
+      await screen.findByText('Administrator')
+      fetchMock.mockClear()
+      rerender(center(invalid))
+      await screen.findByRole('alert')
+      expect(screen.queryByText('Administrator')).toBeNull()
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/me/permissions'))).toBe(false)
+      rerender(center({ organizationId: 'org-1' }))
+      await screen.findByText('Administrator')
+      expect(screen.queryByLabelText('Check permission')).toBeNull()
+      expect(screen.queryByRole('alert')).toBeNull()
+    },
+  )
+
+  it('keeps unsaved profile fields across Suspense and submits them once on reveal', async () => {
+    const fetchMock = setupFetch()
+    const onUpdated = vi.fn()
+    let resume!: () => void
+    const pending = new Promise<void>(resolve => { resume = resolve })
+    function Blocker({ hidden }: { hidden: boolean }) {
+      if (hidden) throw pending
+      return null
+    }
+    const tree = (hidden: boolean) => <IamProvider {...testProviderProps()}>
+      <Suspense fallback="Waiting">
+        <AccountProfilePanel onUpdated={onUpdated} />
+        <Blocker hidden={hidden} />
+      </Suspense>
+    </IamProvider>
+    const { rerender } = render(tree(false))
+    fireEvent.change(await screen.findByDisplayValue('Alex Morgan'), { target: { value: 'User draft' } })
+    rerender(tree(true))
+    expect(screen.getByText('Waiting')).toBeTruthy()
+    await act(async () => { rerender(tree(false)); resume() })
+    expect(screen.getByDisplayValue('User draft')).toBeTruthy()
+    expect(onUpdated).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('Save profile'))
+    await screen.findByText('Profile saved')
+    expect(onUpdated).toHaveBeenCalledOnce()
+    const writes = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH')
+    expect(writes).toHaveLength(1)
+    expect(JSON.parse(String(writes[0]?.[1]?.body)).displayName).toBe('User draft')
   })
 
   it('AccountProfilePanel prioritizes identity and verification, supports shared composition, and updates profile fields', async () => {

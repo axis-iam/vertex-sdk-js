@@ -1,6 +1,7 @@
-import { useState } from 'react'
-import type { CSSProperties, FormEvent } from 'react'
+import { useCallback, useRef, type CSSProperties, type FormEvent } from 'react'
+import { usePermissionInvalidation, type PermissionCheck } from '../hooks/usePermissionInvalidation'
 import { useAccountPermissions } from '../hooks/useAccountPermissions'
+import { useAccountRequestState } from '../hooks/useAccountRequestState'
 import { AccountCenterSurface, AccountEmpty, AccountError, AccountLoading } from './AccountCenterSurface'
 import { resolveAccountCenterLocalization, useAccountCenterAppearance } from './accountCenterConfig'
 import type { AccountCenterColorScheme, AccountCenterLocalization } from './accountCenterConfig'
@@ -31,24 +32,36 @@ export function AccountPermissionsPanel({
   onChecked,
   className,
   style,
+  ...other
 }: AccountPermissionsPanelProps) {
   const ui = useIamUi()
   const [a, resolvedColorScheme] = useAccountCenterAppearance(colorScheme ?? ui.colorScheme, mergeAppearances(ui.appearance, appearance), mergeAppearances(ui.darkAppearance, darkAppearance))
   const l = resolveAccountCenterLocalization(localization, undefined, ui.localization.accountCenter)
-  const { summary, lastCheck, isLoading, isChecking, error, refetch, checkPermission } = useAccountPermissions({ organizationId })
-  const [permission, setPermission] = useState('')
-  const [formError, setFormError] = useState<string | null>(null)
+  const { summary, lastCheck, isLoading, isChecking, error, refetch, checkPermission } = useAccountPermissions({ ...other, organizationId, enabled: true })
+  const { begin, patch, context, value: { permission, required } } = useAccountRequestState({
+    permission: '', required: false,
+  }, showPermissionChecker ? organizationId : undefined, true)
+  const target = organizationId ?? context?.organizationId ?? null
+  const submitted = useRef<PermissionCheck | null>(null)
+  const observations = usePermissionInvalidation(useCallback(update => {
+    if (submitted.current?.retiredBy(update)) begin('submit')
+  }, [begin]))
+  const formError = required ? l.permissionRequiredError : null
   const safeError = formError ?? error?.message ?? null
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const request = begin('submit')
     const requested = permission.trim()
     if (!requested) {
-      setFormError(l.permissionRequiredError)
+      patch(request, { required: true })
       return
     }
-    setFormError(null)
+    const submission = observations.startCheck(target, requested)
+    submitted.current = submission
     const response = await checkPermission({ permission: requested, organizationId })
+    request.assertCurrent()
+    if (!submission.accepts(response)) return
     await onChecked?.(requested, response.allowed)
   }
 
@@ -67,7 +80,7 @@ export function AccountPermissionsPanel({
         <AccountError
           message={formError ?? l.errorMessage(safeError)}
           localization={l}
-          onRetry={formError ? undefined : () => { void refetch(organizationId) }}
+          onRetry={formError || summary ? undefined : () => { void refetch(organizationId) }}
           busy={isLoading}
         />
       )}
@@ -121,11 +134,11 @@ export function AccountPermissionsPanel({
           <div className="axis-iam-account-field">
             <label htmlFor="iam-permission-check">{l.checkPermissionLabel}</label>
             <input className="axis-iam-account-input" id="iam-permission-check" value={permission} disabled={isChecking} placeholder={l.permissionPlaceholder}
-              onChange={(event) => { setFormError(null); setPermission(event.target.value) }} />
+              onChange={(event) => patch(begin('input'), { permission: event.target.value, required: false })} />
           </div>
           <button type="submit" disabled={isChecking}>{isChecking ? l.checkingPermission : l.check}</button>
         </form>
-        {lastCheck && <div className="axis-iam-permission-result" role="status" data-allowed={lastCheck.allowed}>
+        {lastCheck && lastCheck.permission === permission.trim() && <div className="axis-iam-permission-result" role="status" data-allowed={lastCheck.allowed}>
           <code title={l.permissionResult(lastCheck.permission, lastCheck.allowed)}>{l.permissionResult(lastCheck.permission, lastCheck.allowed)}</code>
         </div>}
       </details>}

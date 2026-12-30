@@ -38,19 +38,18 @@ export function AccountProfilePanel({
   const l = resolveAccountCenterLocalization(localization, undefined, ui.localization.accountCenter)
   const { profile, isLoading, isUpdating, error, refetch: refetchProfile, updateProfile } = useAccountProfile()
   const { security, isLoading: isSecurityLoading, error: securityError, refetch: refetchSecurity } = useAccountSecurity()
-  const [form, setForm] = useState<AccountUpdateProfileInput>({})
-  const { begin, patch, value: { saved } } = useAccountRequestState({ saved: false })
-  const clearSaved = () => patch(begin('save'), { saved: false })
+  const { begin, patch, value: { saved, draft } } = useAccountRequestState({
+    saved: false, draft: null as AccountUpdateProfileInput | null,
+  }, undefined, true)
+  const form = { displayName: profile?.displayName, avatarUrl: profile?.avatarUrl, ...draft }
+  const edit = (changes: AccountUpdateProfileInput) => {
+    patch(begin('save'), current => ({ saved: false, draft: { ...current.draft, ...changes } }))
+  }
   const [avatarFailed, setAvatarFailed] = useState(false)
   const [factsRevision, refreshFacts] = useState(0)
   const primaryEmail = usePrimaryEmail(factsRevision)
 
   useEffect(() => {
-    if (!profile) return
-    setForm({
-      displayName: profile.displayName,
-      avatarUrl: profile.avatarUrl,
-    })
     setAvatarFailed(false)
   }, [profile])
 
@@ -58,9 +57,9 @@ export function AccountProfilePanel({
     event.preventDefault()
     const request = begin('save')
     patch(request, { saved: false })
-    await updateProfile(form)
+    await updateProfile(draft ?? form)
     request.assertCurrent()
-    patch(request, { saved: true })
+    patch(request, { saved: true, draft: null })
     await onUpdated?.()
   }
 
@@ -126,10 +125,7 @@ export function AccountProfilePanel({
                 id="iam-account-display-name"
                 value={form.displayName ?? ''}
                 disabled={!editable || isUpdating}
-                onChange={(event) => {
-                  clearSaved()
-                  setForm((current) => ({ ...current, displayName: event.target.value || null }))
-                }}
+                onChange={(event) => edit({ displayName: event.target.value || null })}
               />
             </div>
             <div className="axis-iam-account-field axis-iam-profile-avatar-field">
@@ -140,10 +136,7 @@ export function AccountProfilePanel({
                 type="url"
                 value={form.avatarUrl ?? ''}
                 disabled={!editable || isUpdating}
-                onChange={(event) => {
-                  clearSaved()
-                  setForm((current) => ({ ...current, avatarUrl: event.target.value || null }))
-                }}
+                onChange={(event) => edit({ avatarUrl: event.target.value || null })}
               />
             </div>
 

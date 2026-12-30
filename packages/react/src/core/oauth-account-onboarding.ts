@@ -1,3 +1,4 @@
+import { assertPermissionTarget, normalizePermissionResponse, permissionCheckInput, permissionCheckResponse, PermissionContextError } from './account-permissions'
 import { requestJson } from './http-client'
 import type { BrowserRequestOptions } from './http-client'
 import { IamApiError } from './types'
@@ -91,15 +92,19 @@ export class OAuthAccountOnboardingClient {
   }
 
   async getAccountPermissionSummary(organizationId?: string | null): Promise<AccountPermissionSummary> {
+    assertPermissionTarget(organizationId)
     const params = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : ''
-    return await this.request<AccountPermissionSummary>(`/api/v1/auth/me/permissions${params}`)
+    const summary = normalizePermissionResponse(await this.request<unknown>(`/api/v1/auth/me/permissions${params}`))
+    if (organizationId != null && summary.organizationId !== organizationId) {
+      throw new PermissionContextError()
+    }
+    return summary
   }
 
   async checkAccountPermission(input: AccountPermissionCheckInput): Promise<AccountPermissionCheckResponse> {
-    return await this.request<AccountPermissionCheckResponse>('/api/v1/auth/me/permissions:check', {
-      method: 'POST',
-      json: input,
-    })
+    const body = permissionCheckInput(input)
+    const data = await this.request<unknown>('/api/v1/auth/me/permissions:check', { method: 'POST', json: body })
+    return permissionCheckResponse(data, body)
   }
 
   private async request<T>(path: string, options: BrowserRequestOptions = {}): Promise<T> {
