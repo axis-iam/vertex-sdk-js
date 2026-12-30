@@ -4,7 +4,7 @@ import { AccountSecurityOperations } from './account-security-operations'
 import {
   ServerSession, SessionLogin, UnsupportedOperationError, SessionTransportError,
   parseMfaStepUpResult, parseMfaWebAuthnStartResult, sessionRecord as record, sessionText as text, SessionInvalidatedError,
-  SessionInvitationJourneyClient,
+  SessionInvitationJourneyClient, parseCurrentAccountOrganization,
 } from '@axis-iam/vertex'
 import type {
   AuthenticationFlow, SessionRequest, ServerSessionView, SessionInvalidationReason,
@@ -223,7 +223,9 @@ export class ServerSessionClient {
   async revokeAccountSession(id: string) { await this.request({ action: 'revokeSession', id }) }
   async revokeOtherAccountSessions() { await this.request({ action: 'revokeOtherSessions' }) }
   async listAccountOrganizations() { return array(await this.request({ action: 'organizations' })).map(organization) }
-  async getCurrentAccountOrganization() { const v = await this.request({ action: 'currentOrganization' }); return v === null ? null : organization(v) }
+  async getCurrentAccountOrganization() {
+    return parseCurrentAccountOrganization(await this.request({ action: 'currentOrganization' }))
+  }
   async hasAccountOrganizationMembership(id: string) { return (await this.listAccountOrganizations()).some(v => v.organizationId === id) }
   async switchAccountOrganization(organizationId: string): Promise<T.OrganizationSwitchResponse> {
     this.purposeRefs.clear()

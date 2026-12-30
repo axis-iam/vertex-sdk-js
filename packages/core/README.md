@@ -373,6 +373,12 @@ using our console. `ServerSession` owns safe view/owner/version/deadline and loc
 secret and supports primary/MFA/Provider/cancel. Browser Token methods are not simulated. See the React guide for actual
 IamProvider/AccountCenter wiring and one-time enrollment/recovery-code material handling.
 
+For the `currentOrganization` action, the Cookie transport validates HTTP 200 and a single JSON
+selection before returning it. A custom transport can call `readCurrentAccountOrganization(response)`
+while it still has the HTTP response. `parseCurrentAccountOrganization(value)` checks an already
+decoded selection. Both validate the same six fields and reject malformed data with
+`SessionTransportError`. A selection read preserves the CSRF value for subsequent writes.
+
 `IdTokenVerifier` is the separate Hosted OpenID response validator. Configure exact issuer,
 clientId and same-origin jwksUri; `verify(idToken, expectedNonce)` verifies the producer's ES256
 signature and required issuer/audience/sub/iat/exp/nonce claims, including azp binding where

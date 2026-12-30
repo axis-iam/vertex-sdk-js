@@ -1,3 +1,4 @@
+import { readCurrentAccountOrganization, SessionTransportError } from '@axis-iam/vertex'
 import { IamApiError, IamConfigurationError, IamNetworkError } from './types'
 import type { IamApiErrorDetails } from './types'
 
@@ -26,6 +27,30 @@ export async function requestNoContent(url: string, options: BrowserRequestOptio
 
 export async function request(url: string, options: BrowserRequestOptions = {}): Promise<Response> {
   return executeRequest(url, options, async res => res)
+}
+
+export async function requestCurrentAccountOrganization(url: string, token: string) {
+  const controller = new AbortController()
+  const { signal } = controller
+  const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS)
+  try {
+    const response = await fetch(url, {
+      method: 'GET', headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', redirect: 'error', signal,
+    })
+    // Fetch may resolve at headers and stop forwarding aborts to a pending body.
+    const body = response.body?.pipeThrough(new TransformStream(), { signal })
+    return await readCurrentAccountOrganization(new Response(body, response))
+  } catch (error) {
+    if (signal.aborted || !(error instanceof SessionTransportError) || !error.status) {
+      throw new IamNetworkError('Current organization request failed')
+    }
+    if (error.code === 'SESSION_RESPONSE_INVALID') throw new IamConfigurationError('Invalid current organization response')
+    throw new IamApiError('Current organization request failed', {
+      status: error.status, code: error.code, retryAfterSeconds: error.retryAfterSeconds,
+    })
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 async function executeRequest<T>(url: string, options: BrowserRequestOptions, consume: (res: Response) => Promise<T>): Promise<T> {

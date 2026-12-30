@@ -25,6 +25,38 @@ const authenticated = (owner=ref,version=1) => ({state:'AUTHENTICATED',owner,ver
 const pending = (state='PRELOGIN') => ({state,csrfToken:ref,expiresAt:expiry(),...(state==='PRELOGIN'?{}:{nextAction:state==='MFA_REQUIRED'?'mfa':state==='AUTHENTICATED'?'complete':'authenticate'})})
 afterEach(()=>{cleanup();vi.restoreAllMocks();vi.unstubAllGlobals();sessionStorage.clear()})
 function config() {return {sessionMode:'server_session' as const,sessionTransport:new CookieSessionTransport({origin:window.location.origin}),clientId:'flow-test',issuerUri:'https://iam.test',redirectUri:'/login'}}
+it('validates decoded current selections separately from list membership and rejects stale reads', async () => {
+  const selected = {
+    organizationId: '01900000-0000-7000-8000-000000000001', name: 'Acme', slug: 'acme', role: 'MEMBER',
+    joinedAt: '2026-07-06T00:00:00Z', current: true,
+  }
+  const other = { ...selected, current: false }
+  const request = vi.fn().mockResolvedValueOnce(authenticated()).mockResolvedValueOnce([other])
+  const client = new ServerSessionClient({ ...config(), sessionTransport: { request } })
+  await client.initialize()
+  const view = client.session.getSnapshot()
+  await expect(client.listAccountOrganizations()).resolves.toEqual([other])
+  const read = () => client.getCurrentAccountOrganization()
+  for (const bad of [undefined, {}, [], other, { ...selected, current: 'true' }, { ...selected, joinedAt: null }]) {
+    request.mockResolvedValueOnce(bad).mockResolvedValueOnce(selected)
+    await expect(read()).rejects.toMatchObject({ code: 'SESSION_RESPONSE_INVALID' })
+    await expect(read()).resolves.toEqual(selected)
+    expect(client.session.getSnapshot()).toBe(view)
+  }
+  let finish!: (value: unknown) => void
+  request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const late = expect(read()).rejects.toMatchObject({ code: 'SESSION_INVALIDATED' })
+  client.state.clear()
+  request.mockResolvedValueOnce(authenticated('N'.repeat(43))).mockResolvedValueOnce(null)
+  await client.restoreSession()
+  finish(selected)
+  await late
+  await expect(read()).resolves.toBeNull()
+  expect(client.isAuthenticated()).toBe(true)
+  expect(request.mock.calls.filter(([input]) => input.action === 'currentOrganization')).toHaveLength(14)
+  client.dispose()
+})
+
 function fixture(initial:unknown=pending(), capabilities:unknown=flowCapabilities, policy:unknown=flowPolicy) {
   let view=initial
   const calls:{path:string;body:unknown;headers:Headers}[]=[]

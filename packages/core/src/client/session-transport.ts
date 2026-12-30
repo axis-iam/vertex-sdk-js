@@ -3,6 +3,8 @@ import type { CreateIdentityOperation, CompleteIdentityOperation, IdentityProofP
 import type { MfaOperationReauthentication, MfaOperationType } from './account-security-operations.js'
 import { invitationSessionRoute } from './invitation-journeys.js'
 import type { InvitationSessionRequest } from './invitation-journeys.js'
+import { isInstant, isRecord } from './authorization-error.js'
+import { exactRecord, parseStrictJSON } from './iam-client.js'
 
 export class UnsupportedOperationError extends Error {
   readonly code = 'UNSUPPORTED_OPERATION'
@@ -11,6 +13,86 @@ export class UnsupportedOperationError extends Error {
 export class SessionTransportError extends Error {
   constructor(readonly code: string, readonly status = 0, readonly retryAfterSeconds?: number) { super(code); this.name = 'SessionTransportError' }
 }
+
+export interface CurrentAccountOrganization {
+  organizationId: string
+  name: string
+  slug: string
+  role: 'OWNER' | 'ADMIN' | 'MEMBER'
+  joinedAt: string
+  current: true
+}
+
+// Organization uses Java String.isBlank. Preserve the original text, including non-breaking spaces.
+const javaBlank = /^[\t-\r\u001c-\u0020\u1680\u2000-\u2006\u2008-\u200a\u2028\u2029\u205f\u3000]*$/u
+function organizationLabel(value: unknown): value is string {
+  return typeof value === 'string' && !javaBlank.test(value) && !/[\u0000\ud800-\udfff]/u.test(value) && [...value].length <= 255
+}
+
+/** Decoded current selection from a SessionTransport. List entries may instead be non-current. */
+export function parseCurrentAccountOrganization(value: unknown): CurrentAccountOrganization | null {
+  if (value === null) return null
+  const fields = ['organizationId', 'name', 'slug', 'role', 'joinedAt', 'current']
+  let selection: Record<string, unknown>
+  try {
+    // Snapshot custom transport values here so a failing accessor cannot expose its error.
+    selection = { ...exactRecord(value, fields, 'current organization') }
+  } catch {
+    throw new SessionTransportError('SESSION_RESPONSE_INVALID')
+  }
+  const { organizationId, name, slug, role, joinedAt, current } = selection
+  if (typeof organizationId !== 'string' || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(organizationId) ||
+      !organizationLabel(name) || !organizationLabel(slug) ||
+      (role !== 'OWNER' && role !== 'ADMIN' && role !== 'MEMBER') ||
+      typeof joinedAt !== 'string' || !joinedAt.endsWith('Z') || !isInstant(joinedAt) || current !== true) {
+    throw new SessionTransportError('SESSION_RESPONSE_INVALID')
+  }
+  return { organizationId, name, slug, role, joinedAt, current }
+}
+
+// Only public Server and Console codes may cross the current organization error boundary.
+const organizationErrorCodes = new Set([
+  'BAD_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'INTERNAL_ERROR',
+  'INVALID_TOKEN', 'TOKEN_REVOKED', 'SESSION_REVOKED', 'INVALID_AUTHENTICATION_CONTEXT', 'TOKEN_BINDING_REQUIRED',
+  'AUTHORIZATION_UNAVAILABLE', 'SESSION_VALIDATION_UNAVAILABLE', 'TOKEN_REVOCATION_UNAVAILABLE',
+  'TOO_MANY_REQUESTS', 'too_many_requests', 'invalid_client', 'invalid_grant',
+  'CONSOLE_SESSION_REQUIRED', 'CONSOLE_SESSION_EXPIRED', 'CONSOLE_REAUTHENTICATION_REQUIRED',
+  'CONSOLE_SESSION_CHANGED', 'CONSOLE_REQUEST_BINDING_REJECTED', 'CONSOLE_REQUEST_REJECTED',
+  'CONSOLE_ROUTE_NOT_REGISTERED', 'CONSOLE_STEP_UP_NOT_REGISTERED', 'CONSOLE_QUERY_NOT_REGISTERED',
+  'CONSOLE_HEADER_NOT_REGISTERED', 'CONSOLE_BODY_NOT_REGISTERED', 'CONSOLE_BODY_TOO_LARGE',
+  'CONSOLE_CONTENT_TYPE_REQUIRED', 'CONSOLE_JSON_REQUIRED', 'CONSOLE_INVALID_JSON', 'CONSOLE_INVALID_MEDIA_TYPE',
+  'CONSOLE_RESPONSE_TOO_LARGE', 'CONSOLE_UPSTREAM_REDIRECT_REJECTED',
+  'CONSOLE_BUSINESS_UNAVAILABLE', 'CONSOLE_BUSINESS_INTERRUPTED',
+  'IAM_CONSOLE_INVALID_RESPONSE', 'IAM_CONSOLE_OPERATION_REJECTED', 'IAM_CONSOLE_UNAVAILABLE', 'IAM_CONSOLE_INTERRUPTED',
+])
+
+/** Validate the HTTP envelope before a transport discards it or applies session metadata. */
+export async function readCurrentAccountOrganization(response: Response): Promise<CurrentAccountOrganization | null> {
+  const { status, headers } = response
+  if (!response.ok) {
+    const retry = headers.get('Retry-After')
+    const seconds = retry !== null && /^\d+$/.test(retry) && Number.isSafeInteger(Number(retry)) ? Number(retry) : undefined
+    const body: unknown = await response.json().catch(() => null)
+    const code = isRecord(body) ? body.error ?? body.code : undefined
+    const safeCode = typeof code === 'string' && organizationErrorCodes.has(code) ? code : 'SESSION_REQUEST_FAILED'
+    throw new SessionTransportError(safeCode, status, seconds)
+  }
+  const media = headers.get('Content-Type')
+  if (status !== 200 || !media || !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(media)) {
+    // Reject at the headers without leaving an unread stream open or waiting for its producer.
+    void response.body?.cancel().catch(() => {})
+    throw new SessionTransportError('SESSION_RESPONSE_INVALID', status)
+  }
+  const bytes = await response.arrayBuffer().catch(() => { throw new SessionTransportError('SESSION_REQUEST_FAILED') })
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return parseCurrentAccountOrganization(parseStrictJSON(text))
+  } catch {
+    // JSON parser diagnostics can contain private response bytes and field names.
+    throw new SessionTransportError('SESSION_RESPONSE_INVALID', status)
+  }
+}
+
 export type ProviderRegistrationProof =
   | { registrationGrantToken: string; registrationAccessCode?: never }
   | { registrationAccessCode: string; registrationGrantToken?: never }
@@ -239,6 +321,11 @@ export class CookieSessionTransport implements SessionTransport {
         method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         ...(write ? { body: JSON.stringify('body' in input ? input.body : {}) } : {}),
       })
+      if (input.action === 'currentOrganization') {
+        const selection = await readCurrentAccountOrganization(response)
+        if (revision !== this.revision) throw new SessionTransportError('SESSION_INVALIDATED')
+        return selection
+      }
       if (!response.ok) {
         let code = 'SESSION_REQUEST_FAILED'
         const data: unknown = await response.json().catch(() => null)
@@ -252,6 +339,11 @@ export class CookieSessionTransport implements SessionTransport {
       if (data && typeof data === 'object' && 'csrfToken' in data && typeof data.csrfToken === 'string') this.csrf = ref(data.csrfToken)
       if (input.action === 'cancel' || input.action === 'logout') { this.csrf = null; ++this.revision; this.writePending = false }
       return data
+    } catch (error) {
+      if (input.action === 'currentOrganization' && !(error instanceof SessionTransportError)) {
+        throw new SessionTransportError('SESSION_REQUEST_FAILED')
+      }
+      throw error
     } finally { if (write && (revision === this.revision || input.action === 'logout')) this.writePending = false }
   }
 }

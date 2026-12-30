@@ -1,5 +1,6 @@
 import { assertPermissionTarget, normalizePermissionResponse, permissionCheckInput, permissionCheckResponse, PermissionContextError } from './account-permissions'
-import { requestJson } from './http-client'
+import { SessionInvalidatedError, type CurrentAccountOrganization } from '@axis-iam/vertex'
+import { requestCurrentAccountOrganization, requestJson } from './http-client'
 import type { BrowserRequestOptions } from './http-client'
 import { IamApiError } from './types'
 import type {
@@ -75,8 +76,9 @@ export class OAuthAccountOnboardingClient {
     return await this.request<AccountOrganization[]>('/api/v1/auth/me/organizations')
   }
 
-  async getCurrentAccountOrganization(): Promise<AccountOrganization | null> {
-    return await this.request<AccountOrganization | null>('/api/v1/auth/me/organizations/current')
+  async getCurrentAccountOrganization(): Promise<CurrentAccountOrganization | null> {
+    return this.authenticatedRequest('accessToken', (issuer, token) =>
+      requestCurrentAccountOrganization(issuer + '/api/v1/auth/me/organizations/current', token))
   }
 
   async switchAccountOrganization(organizationId: string): Promise<OrganizationSwitchResponse> {
@@ -107,13 +109,26 @@ export class OAuthAccountOnboardingClient {
     return permissionCheckResponse(data, body)
   }
 
-  private async request<T>(path: string, options: BrowserRequestOptions = {}): Promise<T> {
+  private request<T>(path: string, options: BrowserRequestOptions = {}): Promise<T> {
+    return this.authenticatedRequest('session', (issuer, token) =>
+      requestJson<T>(issuer + path, { ...options, bearerToken: token }))
+  }
+
+  private async authenticatedRequest<T>(
+    binding: 'session' | 'accessToken',
+    send: (issuer: string, token: string) => Promise<T>,
+  ): Promise<T> {
     const token = this.requireCurrentAccessToken()
-    const assertCurrent = this.captureOwner()
+    const assertOwner = this.captureOwner()
+    const assertCurrent = () => {
+      assertOwner()
+      // Refresh can change the selected organization without replacing the session.
+      if (binding === 'accessToken' && this.getAccessToken() !== token) throw new SessionInvalidatedError()
+    }
     try {
       const config = await this.discover()
       assertCurrent()
-      const result = await requestJson<T>(`${config.issuer}${path}`, { ...options, bearerToken: token })
+      const result = await send(config.issuer, token)
       assertCurrent()
       return result
     } catch (error) {

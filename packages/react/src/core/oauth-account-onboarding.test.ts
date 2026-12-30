@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OAuthClient } from './oauth-client'
+import { makeTestUser } from '../test-utils'
+import { IamConfigurationError, IamNetworkError } from './types'
 import type { TokenManager } from './token-manager'
 import type { OIDCConfiguration, TokenSet } from './types'
 
@@ -136,6 +138,40 @@ describe('OAuthClient account organization onboarding surface', () => {
       displayName: 'New User',
       avatarUrl: null,
     })
+  })
+
+  it('distinguishes JSON null and an active selection from invalid current responses on the same client', async () => {
+    const tokens = makeTokenSet()
+    storeOAuthTokens(client.tokenManager, tokens)
+    const selected = {
+      organizationId: '01900000-0000-7000-8000-000000000001', name: 'Acme', slug: 'acme', role: 'ADMIN',
+      joinedAt: '2026-07-06T00:00:00Z', current: true,
+    }
+    fetchMock.mockResolvedValueOnce(Response.json(mockOidcConfig))
+    const read = () => client.getCurrentAccountOrganization()
+    for (const response of [
+      new Response('', { headers: { 'Content-Type': 'application/json' } }), Response.json({}),
+      Response.json({ ...selected, current: false }), Response.json({ ...selected, organizationId: undefined }),
+      new Response(null, { status: 204 }), new Response('null'),
+      new Response('{"private-data"', { headers: { 'Content-Type': 'application/json' } }),
+    ]) {
+      fetchMock.mockResolvedValueOnce(response).mockResolvedValueOnce(Response.json(selected))
+      await expect(read()).rejects.toBeInstanceOf(IamConfigurationError)
+      await expect(read()).resolves.toEqual(selected)
+    }
+    fetchMock.mockResolvedValueOnce(Response.json({ status: 200, message: 'private-data', error: 'PRIVATE_DATA' }, {
+      status: 503, headers: { 'Retry-After': '3' },
+    })).mockRejectedValueOnce(new Error('private-data')).mockResolvedValueOnce(Response.json(null))
+    await expect(read()).rejects.toMatchObject({ name: 'IamApiError', status: 503, code: 'SESSION_REQUEST_FAILED',
+      message: 'Current organization request failed', retryAfterSeconds: 3, details: undefined })
+    await expect(read()).rejects.toEqual(new IamNetworkError('Current organization request failed'))
+    await expect(read()).resolves.toBeNull()
+    expect(client.tokenManager.getAccessToken()).toBe(tokens.access_token)
+    expect(fetchMock).toHaveBeenCalledTimes(18)
+    for (const [url, init] of fetchMock.mock.calls.slice(1)) {
+      expect(url).toBe(ISSUER + '/api/v1/auth/me/organizations/current')
+      expect(init).toMatchObject({ method: 'GET', redirect: 'error', cache: 'no-store', headers: { Authorization: 'Bearer ' + tokens.access_token } })
+    }
   })
 
   it('lists organizations and returns switch continuation without mutating JWT org claims', async () => {
@@ -335,7 +371,42 @@ describe('OAuthClient account organization onboarding surface', () => {
 })
 
 describe('OAuth account request ownership', () => {
-  it.each(['profile', 'organizations', 'sessions', 'update', 'revoke', 'revoke-others', 'switch'] as const)('rejects a late %s result after same-client replacement', async operation => {
+  it.each([200, 401])('drops a late current selection (%s) after rotation within the same session', async status => {
+    const client = new OAuthClient(defaultConfig)
+    const original = makeTokenSet()
+    storeOAuthTokens(client.tokenManager, original)
+    const user = makeTestUser()
+    const selected = {
+      organizationId: '01900000-0000-7000-8000-000000000002', name: 'Beta', slug: 'beta', role: 'MEMBER',
+      joinedAt: '2026-07-06T00:00:00Z', current: true,
+    }
+    const context = user.authenticationContext
+    Object.assign(context, { clientId: defaultConfig.clientId, organizationId: selected.organizationId,
+      organizationSlug: selected.slug, organizationRole: selected.role })
+    const summary = { applicationId: context.applicationId, organizationId: selected.organizationId, roles: [], permissions: [] }
+    let finish!: (response: Response) => void
+    const request = vi.fn().mockResolvedValueOnce(Response.json(mockOidcConfig))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(Response.json({ ...original, access_token: 'rotated', refresh_token: 'next' }))
+      .mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(summary))
+      .mockResolvedValueOnce(Response.json(selected))
+    vi.stubGlobal('fetch', request)
+    try {
+      const late = expect(client.getCurrentAccountOrganization()).rejects.toMatchObject({ code: 'SESSION_INVALIDATED' })
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      await client.refreshToken()
+      finish(Response.json(null, { status }))
+      await late
+      expect(client.state.getUser()?.orgId).toBe(selected.organizationId)
+      await expect(client.getCurrentAccountOrganization()).resolves.toEqual(selected)
+      expect(request).toHaveBeenCalledTimes(6)
+    } finally {
+      client.dispose()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each(['profile', 'organizations', 'current', 'sessions', 'update', 'revoke', 'revoke-others', 'switch'] as const)('rejects a late %s result after same-client replacement', async operation => {
     const client = new OAuthClient(defaultConfig, { startPaused: true })
     storeOAuthTokens(client.tokenManager, makeTokenSet())
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(mockOidcConfig))))
@@ -344,6 +415,7 @@ describe('OAuth account request ownership', () => {
     vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     const promise = operation === 'profile' ? client.getAccountProfile()
       : operation === 'organizations' ? client.listAccountOrganizations()
+      : operation === 'current' ? client.getCurrentAccountOrganization()
       : operation === 'sessions' ? client.listAccountSessions()
       : operation === 'update' ? client.updateAccountProfile({ displayName: 'old' })
       : operation === 'revoke' ? client.revokeAccountSession('old')

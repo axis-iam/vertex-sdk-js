@@ -54,6 +54,8 @@ export type { PendingAuthorization } from './client/pending-authorization.js'
 
 export { CookieSessionTransport, ConnectedAppSessionTransport, SessionTransportError, UnsupportedOperationError, providerAuthorization } from './client/session-transport.js'
 export type { SessionTransport, SessionRequest, ProviderRegistrationProof } from './client/session-transport.js'
+export { parseCurrentAccountOrganization, readCurrentAccountOrganization } from './client/session-transport.js'
+export type { CurrentAccountOrganization } from './client/session-transport.js'
 export { ServerSession, SessionLogin, parseServerSession, sessionRecord, sessionText } from './client/server-session.js'
 export type { ServerSessionView, AuthenticationFlow, LoginView } from './client/server-session.js'
 export { parseIdentifierRestrictions, parseAuthCapabilities, parseDefaultLogin, parseSignupIdentifierKinds, parsePasswordIdentifierKinds, AuthCapabilitiesError } from './client/auth-capabilities.js'

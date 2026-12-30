@@ -1,6 +1,6 @@
 import { validateIamConfig } from './iam-config'
 import { AccountSecurityOperations } from './account-security-operations'
-import type { AuthenticationFlow } from '@axis-iam/vertex'
+import type { AuthenticationFlow, CurrentAccountOrganization } from '@axis-iam/vertex'
 import { registrationGrantBody } from './auth-flow-client'
 import { IdentityClient } from './identity-client'
 import type {
@@ -506,7 +506,7 @@ export class OAuthClient {
     return await this.accountOnboarding.listAccountOrganizations()
   }
 
-  async getCurrentAccountOrganization(): Promise<AccountOrganization | null> {
+  async getCurrentAccountOrganization(): Promise<CurrentAccountOrganization | null> {
     return await this.accountOnboarding.getCurrentAccountOrganization()
   }
 

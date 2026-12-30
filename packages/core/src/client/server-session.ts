@@ -76,6 +76,7 @@ export class ServerSession {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener) }
   private notify() { for (const listener of this.listeners) listener() }
   getSnapshot() { return this.view }
+  private get confirmedVersion() { return this.view && 'version' in this.view ? this.view.version : undefined }
   getViewState() { return { status: this.error ? 'error' as const : this.view && Date.parse(this.view.expiresAt) <= Date.now() ? 'expired' as const : this.loading ? 'loading' as const : this.isAuthenticated() ? 'ready' as const : 'anonymous' as const, error: this.error, expiresAt: this.view ? Date.parse(this.view.expiresAt) : null } }
   isAuthenticated() { return !this.error && this.view !== null && 'profile' in this.view && Date.parse(this.view.expiresAt) > Date.now() }
   getUser(): CurrentUser | null { return this.isAuthenticated() && this.view && 'profile' in this.view ? this.view.profile : null }
@@ -114,15 +115,24 @@ export class ServerSession {
   async action(request: SessionRequest): Promise<unknown> {
     const generation = this.generation
     if (this.view && Date.parse(this.view.expiresAt) <= Date.now()) { this.clear(); throw new SessionInvalidatedError() }
+    // A BFF token refresh can advance the version without changing the session owner.
+    const selectionVersion = request.action === 'currentOrganization' ? this.confirmedVersion : undefined
+    const assertOwner = () => {
+      this.assertCurrent(generation)
+      if (selectionVersion !== undefined && this.confirmedVersion !== selectionVersion) {
+        throw new SessionInvalidatedError()
+      }
+    }
+    let result: unknown
     try {
-      const result = await this.transport.request(request)
-      this.assertCurrent(generation)
-      return result
+      result = await this.transport.request(request)
     } catch (error) {
-      this.assertCurrent(generation)
+      assertOwner()
       if (error instanceof SessionTransportError && error.status === 401) this.clear('unauthorized')
       throw error
     }
+    assertOwner()
+    return result
   }
   async loginAction(request: SessionRequest): Promise<ServerSessionView> {
     const raw = await this.action(request)

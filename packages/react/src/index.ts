@@ -167,7 +167,7 @@ export { ServerSessionClient } from './core/server-session-client'
 export type { SessionIdentityOperation, OperationView } from './core/server-session-client'
 export type { AuthClient } from './core/auth-client'
 export { CookieSessionTransport, UnsupportedOperationError, SessionTransportError } from '@axis-iam/vertex'
-export type { SessionTransport, SessionRequest } from '@axis-iam/vertex'
+export type { SessionTransport, SessionRequest, CurrentAccountOrganization } from '@axis-iam/vertex'
 export { useServerSession } from './hooks/useServerSession'
 
 export { AccountSecurityPanel } from './components/AccountSecurityPanel'

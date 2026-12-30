@@ -429,6 +429,27 @@ argument of `normalizePhoneIdentifier(value, region, allowedRegions)`. Binding c
 No browser consumer receives an email-domain allow-list. The server rechecks current policy
 when accepting/consuming proofs; these UI helpers do not grant permission or revoke sessions.
 
+### Reading the current organization
+
+Both `OAuthClient` and `ServerSessionClient` expose the same read. With your authenticated client:
+
+```ts
+const selection = await client.getCurrentAccountOrganization()
+const label = selection === null ? 'No organization selected' : selection.name
+```
+
+The result is `CurrentAccountOrganization | null`. An absent or archived selection returns JSON
+`null`. A selection includes `organizationId`, `name`, `slug`, `role`, `joinedAt` and `current: true`.
+The built-in transports require HTTP 200 and `application/json`. Empty bodies, incomplete objects
+and non-current memberships reject the read. OAuth reports `IamConfigurationError` for malformed
+success responses, `IamApiError` for HTTP errors and `IamNetworkError` for network failures.
+Cookie transport reports `SessionTransportError`. Custom session transports validate the HTTP
+response before returning a decoded value for the client to check.
+
+`useAccountOrganizations` derives its selection from the membership list, which also contains
+non-current memberships. After `switchAccountOrganization` returns the HTTP 202 continuation,
+refresh or reauthenticate with the chosen organization to obtain its identity.
+
 ### Account Security: Embedded, Dialog, AccountCenter And Headless
 
 `AccountCenter` has six sections: `profile`, `methods`, `password`, `security`,
