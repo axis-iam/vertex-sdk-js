@@ -1,3 +1,5 @@
+import type { Role } from '@axis-iam/vertex/server'
+
 /**
  * Mock IAM server fetch handler for testing without MSW.
  * Intercepts permission-management endpoints and, when configured, Portal Open
@@ -17,63 +19,80 @@ export interface MockIamServerConfig {
   rolesToPerms: Record<string, string[]>
   rolePermissions?: Array<{ key: string; name: string; permissions: string[] }>
   portalEndpoint?: string
-  portalRoles?: Array<Record<string, unknown>>
-  portalReadToken?: string
-  portalWriteToken?: string
+  portalRoles?: Array<Omit<Role, 'etag'>>
+}
+
+function hasClientCredentials(value: string | null): boolean {
+  if (!value?.startsWith('Basic ')) return false
+  try {
+    const decoded = atob(value.slice(6))
+    const separator = decoded.indexOf(':')
+    return separator > 0 && separator < decoded.length - 1
+  } catch {
+    return false
+  }
+}
+
+function portalError(status: number, error: string) {
+  return Response.json({ status, error, message: 'Portal Open API request rejected', timestamp: new Date().toISOString(), details: {} }, { status })
+}
+
+function pageValue(query: URLSearchParams, key: string, fallback: number): number {
+  const values = query.getAll(key)
+  if (!values.length) return fallback
+  return values.length === 1 && /^\d+$/.test(values[0]) ? Number(values[0]) : NaN
+}
+
+function listRoles(config: MockIamServerConfig, query: URLSearchParams) {
+  const number = pageValue(query, 'page', 0)
+  const size = pageValue(query, 'size', 20)
+  if (!Number.isInteger(number) || number > 2_147_483_647 || !Number.isInteger(size) || size < 1 || size > 100) {
+    return portalError(400, 'VALIDATION_ERROR')
+  }
+  const roles = [...(config.portalRoles ?? [])].sort((a, b) => {
+    if (a.key !== b.key) return a.key < b.key ? -1 : 1
+    return a.id.localeCompare(b.id)
+  })
+  return Response.json({
+    content: roles.slice(number * size, (number + 1) * size),
+    page: { number, size, totalElements: roles.length, totalPages: Math.ceil(roles.length / size) },
+  })
 }
 
 export function createMockIamFetch(config: MockIamServerConfig) {
+  const roleTokens = new Map([
+    ['roles:read', crypto.randomUUID()],
+    ['roles:write', crypto.randomUUID()],
+  ])
+  const issuer = config.endpoint.replace(/\/+$/, '')
+  const portal = config.portalEndpoint?.replace(/\/+$/, '')
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-    const method = init?.method?.toUpperCase() ?? 'GET'
-
-    // POST /oauth2/token for Portal Open API client_credentials.
-    if (method === 'POST' && url === `${config.endpoint.replace(/\/$/, '')}/oauth2/token`) {
-      const body = new URLSearchParams(init?.body as string)
-      const scope = body.get('scope')
-      if (body.get('grant_type') !== 'client_credentials' || !scope) {
-        return new Response(JSON.stringify({ error: 'invalid_scope' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json' },
-        })
+    const url = input instanceof Request ? input.url : String(input)
+    const method = init?.method?.toUpperCase() ?? (input instanceof Request ? input.method : 'GET')
+    if (method === 'POST' && url === issuer + '/oauth2/token') {
+      const request = new Request(input, init)
+      const authorization = request.headers.get('Authorization')
+      if (!hasClientCredentials(authorization)) {
+        return Response.json({ error: 'invalid_client' }, { status: 401 })
       }
-      if (scope !== 'portal:openapi:read' && scope !== 'portal:openapi:write') {
-        return new Response(JSON.stringify({ error: 'invalid_scope' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json' },
-        })
+      if (request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') {
+        return Response.json({ error: 'invalid_request' }, { status: 400 })
       }
-      return new Response(
-        JSON.stringify({
-          access_token: scope === 'portal:openapi:write'
-            ? config.portalWriteToken ?? 'mock-portal-write-token'
-            : config.portalReadToken ?? 'mock-portal-read-token',
-          token_type: 'Bearer',
-          expires_in: 3600,
-          scope,
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      )
+      const form = new URLSearchParams(await request.text())
+      const scopes = form.getAll('scope')
+      const token = roleTokens.get(scopes[0])
+      if (form.getAll('grant_type').length !== 1 || form.get('grant_type') !== 'client_credentials' ||
+          scopes.length !== 1 || !token) {
+        return Response.json({ error: 'invalid_scope' }, { status: 400 })
+      }
+      return Response.json({ access_token: token, token_type: 'Bearer', expires_in: 3600, scope: scopes[0] })
     }
 
-    // GET /open/v1/roles on iam-portal with a machine bearer token.
-    if (
-      config.portalEndpoint
-      && method === 'GET'
-      && url === `${config.portalEndpoint.replace(/\/$/, '')}/open/v1/roles`
-    ) {
-      const authorization = readHeader(init?.headers, 'Authorization')
-      if (authorization !== `Bearer ${config.portalReadToken ?? 'mock-portal-read-token'}`
-        && authorization !== `Bearer ${config.portalWriteToken ?? 'mock-portal-write-token'}`) {
-        return new Response(JSON.stringify({ code: 'OPEN_API_MACHINE_TOKEN_REQUIRED' }), {
-          status: 401,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      }
-      return new Response(JSON.stringify(config.portalRoles ?? []), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
+    if (portal && method === 'GET' && url.split('?', 1)[0] === portal + '/open/v1/roles') {
+      const authorization = new Request(input, init).headers.get('Authorization')
+      if (authorization === 'Bearer ' + roleTokens.get('roles:write')) return portalError(403, 'OPEN_API_SCOPE_INSUFFICIENT')
+      if (authorization !== 'Bearer ' + roleTokens.get('roles:read')) return portalError(401, 'OPEN_API_MACHINE_TOKEN_REQUIRED')
+      return listRoles(config, new URL(url).searchParams)
     }
 
     // POST /open/v1/permissions:resolve
@@ -108,18 +127,4 @@ export function createMockIamFetch(config: MockIamServerConfig) {
 
     return new Response('Not Found', { status: 404 })
   }
-}
-
-function readHeader(headers: HeadersInit | undefined, name: string): string | null {
-  if (!headers) {
-    return null
-  }
-  if (headers instanceof Headers) {
-    return headers.get(name)
-  }
-  if (Array.isArray(headers)) {
-    const match = headers.find(([key]) => key.toLowerCase() === name.toLowerCase())
-    return match?.[1] ?? null
-  }
-  return headers[name] ?? headers[name.toLowerCase()] ?? null
 }

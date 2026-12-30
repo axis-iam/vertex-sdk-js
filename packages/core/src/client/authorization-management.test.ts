@@ -22,11 +22,13 @@ describe('authorization management helpers', () => {
 
   it('uses all eight exact scopes, methods, paths, and concurrency headers', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = []
+    const tokenScopes: string[] = []
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input); calls.push({ url, init })
       if (url.endsWith('/oauth2/token')) {
-        const scope = new URLSearchParams(String(init?.body)).get('scope')!
-        return json({ access_token: `${scope}-token`, token_type: 'Bearer', expires_in: 3600, scope })
+        const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope')!
+        tokenScopes.push(scope)
+        return json({ access_token: scope.replace(/:/g, '-') + '-token', token_type: 'Bearer', expires_in: 3600, scope })
       }
       const path = new URL(url).pathname; const method = init?.method
       if (method === 'DELETE') return new Response(null, { status: 204 })
@@ -42,7 +44,6 @@ describe('authorization management helpers', () => {
     await client.listPermissions(); await client.getPermission(permissionId); await client.createPermission({ resource: 'orders', action: 'read', name: 'Read' }, { idempotencyKey: 'permission-key' }); await client.updatePermission(permissionId, { name: 'Read 2' }, '"1"'); await client.deletePermission(permissionId, '"2"')
     await client.listRolePermissions(roleId); await client.replaceRolePermissions(roleId, [permissionId], '"1"')
     await client.listUserRoles(userId); await client.createUserRole(userId, { roleId, condition: null }, { idempotencyKey: 'assignment-key' }); await client.updateUserRole(userId, assignmentId, { condition: { expression: "department == 'sales'", description: null } }, '"1"'); await client.deleteUserRole(userId, assignmentId, '"2"')
-    const tokenScopes = calls.filter((call) => call.url.endsWith('/oauth2/token')).map((call) => new URLSearchParams(String(call.init?.body)).get('scope'))
     expect(new Set(tokenScopes)).toEqual(new Set([ROLES_READ_SCOPE, ROLES_WRITE_SCOPE, PERMISSIONS_READ_SCOPE, PERMISSIONS_WRITE_SCOPE, ROLE_PERMISSIONS_READ_SCOPE, ROLE_PERMISSIONS_WRITE_SCOPE, USER_ROLES_READ_SCOPE, USER_ROLES_WRITE_SCOPE]))
     expect(calls.some((call) => (call.init?.headers as Record<string,string>)?.['Idempotency-Key'] === 'role-key')).toBe(true)
     expect(calls.filter((call) => ['PATCH','PUT','DELETE'].includes(call.init?.method ?? '')).every((call) => (call.init?.headers as Record<string,string>)?.['If-Match']?.startsWith('"'))).toBe(true)
@@ -53,14 +54,14 @@ describe('authorization management helpers', () => {
     await expect(client.createPermission({ resource: '*', action: 'read', name: 'bad' })).rejects.toMatchObject({ code: 'invalid_permission_key' })
     await expect(client.listRoles({ size: 101 })).rejects.toMatchObject({ code: 'invalid_authorization_response' })
     await expect(client.updateRole(roleId, { name: 'x' }, 'W/"1"')).rejects.toMatchObject({ code: 'invalid_authorization_response' })
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/oauth2/token') ? json({ access_token: 't', token_type: 'Bearer', expires_in: 3600, scope: new URLSearchParams(String(init?.body)).get('scope') }) : json({ content: [] }))
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/oauth2/token') ? json({ access_token: 't', token_type: 'Bearer', expires_in: 3600, scope: new URLSearchParams(await new Response(init?.body).text()).get('scope') }) : json({ content: [] }))
     await expect(client.listRoles()).rejects.toMatchObject({ code: 'invalid_authorization_response' })
   })
 
   it('binds object responses to the requested path identity', async () => {
     let responseBody: unknown = role
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/oauth2/token')
-      ? json({ access_token: 't', token_type: 'Bearer', expires_in: 3600, scope: new URLSearchParams(String(init?.body)).get('scope') })
+      ? json({ access_token: 't', token_type: 'Bearer', expires_in: 3600, scope: new URLSearchParams(await new Response(init?.body).text()).get('scope') })
       : json(responseBody, 200, { ETag: '"1"' }))
     const client = new PortalOpenApiClient({ issuer: 'https://auth.test', portalEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret' })
     const wrongId = '523e4567-e89b-42d3-a456-426614174000'
@@ -122,7 +123,7 @@ describe('authorization management helpers', () => {
   ])('fails closed for malformed %s responses', async (_name, expectedPath, responseBody) => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).endsWith('/oauth2/token')) {
-        const scope = new URLSearchParams(String(init?.body)).get('scope')!
+        const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope')!
         return json({ access_token: 'token', token_type: 'Bearer', expires_in: 3600, scope })
       }
       expect(new URL(String(input)).pathname + new URL(String(input)).search).toBe(expectedPath)
@@ -154,7 +155,7 @@ describe('authorization page responses', () => {
       clientId: 'example', clientSecret: 'fixture' })
     vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
       if (String(url).endsWith('/oauth2/token')) {
-        const scope = new URLSearchParams(String(init?.body)).get('scope')
+        const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope')
         return json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 600, scope })
       }
       if (typeof response === 'string') return new Response(response)

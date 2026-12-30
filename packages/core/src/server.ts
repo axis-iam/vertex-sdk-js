@@ -80,8 +80,6 @@ export {
   PortalOpenApiError,
   PortalOpenApiTokenError,
   USERS_READ_SCOPE,
-  PORTAL_OPEN_API_READ_SCOPE,
-  PORTAL_OPEN_API_WRITE_SCOPE,
   REGISTRATION_GRANTS_READ_SCOPE,
   REGISTRATION_GRANTS_WRITE_SCOPE,
   REGISTRATION_GRANTS_REDEMPTIONS_READ_SCOPE,
@@ -120,7 +118,6 @@ export type {
 export type {
   PortalOpenApiClientConfig,
   PortalOpenApiMachineToken,
-  PortalOpenApiMethod,
   PortalOpenApiScope,
   RegistrationGrant,
   RegistrationGrantType,

@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as organizationHttp from './organization-http.js'
 import * as transport from './user-directory-transport.js'
 import {
-  PORTAL_OPEN_API_READ_SCOPE,
-  PORTAL_OPEN_API_WRITE_SCOPE,
+  ROLES_READ_SCOPE,
+  ROLES_WRITE_SCOPE,
   ORGANIZATIONS_READ_SCOPE,
   ORGANIZATIONS_WRITE_SCOPE,
   ORGANIZATION_INVITATIONS_READ_SCOPE,
@@ -146,7 +146,64 @@ it('uses the first organization response and leaves recovery to the caller', asy
   }
 })
 
+it('stops at the first redirect or 421 during issuance and role creation', async () => {
+  const calls: string[] = []
+  let refusal = 0
+  let refuseToken = true
+  const server = createServer(async (req, res) => {
+    let data = ''
+    for await (const part of req) data += part
+    const token = req.url === '/oauth2/token'
+    calls.push(req.method + ' ' + req.url)
+    res.setHeader('Content-Type', 'application/json')
+    if (refusal && token === refuseToken) {
+      res.writeHead(refusal, { Location: '/unexpected' })
+      refusal = 0
+      return res.end('{}')
+    }
+    if (token) {
+      const scope = new URLSearchParams(data).get('scope')
+      return res.end(JSON.stringify({ access_token: 'fixture', token_type: 'Bearer', expires_in: 120, scope }))
+    }
+    res.writeHead(403)
+    res.end(JSON.stringify({ error: 'OPEN_API_SCOPE_INSUFFICIENT' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP listener')
+    const issuer = 'http://127.0.0.1:' + address.port
+    for (const status of [307, 308, 421]) {
+      calls.length = 0
+      const client = new PortalOpenApiClient({ issuer, portalEndpoint: issuer, clientId: 'test', clientSecret: 'fixture' })
+      const create = () => client.createRole({ key: 'manager', name: 'Manager' }, { idempotencyKey: 'create-key' })
+      refuseToken = true
+      refusal = status
+      await expect(create()).rejects.toMatchObject({ name: 'PortalOpenApiTokenError', status })
+      expect(calls).toEqual(['POST /oauth2/token'])
+      refuseToken = false
+      refusal = status
+      await expect(create()).rejects.toMatchObject({ name: 'PortalOpenApiError', status })
+      expect(calls).toEqual(['POST /oauth2/token', 'POST /oauth2/token', 'POST /open/v1/roles'])
+      await expect(create()).rejects.toMatchObject({ status: 403, code: 'OPEN_API_SCOPE_INSUFFICIENT' })
+      expect(calls.slice(3)).toEqual(['POST /open/v1/roles'])
+    }
+  } finally {
+    const closed = once(server, 'close')
+    server.close()
+    server.closeAllConnections()
+    await closed
+  }
+})
+
 describe('PortalOpenApiClient', () => {
+  const role = {
+    id: '123e4567-e89b-42d3-a456-426614174000', key: 'admin', name: 'Admin', description: null,
+    system: false, version: 1, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+  }
+  const rolesPage = { content: [role], page: { ...page(), totalElements: 1, totalPages: 1 } }
+  const originalFetch = globalThis.fetch
   const config = {
     issuer: 'https://auth.example.com/',
     portalEndpoint: 'https://portal.example.com/',
@@ -173,6 +230,7 @@ describe('PortalOpenApiClient', () => {
   })
 
   afterEach(() => {
+    globalThis.fetch = originalFetch
     vi.restoreAllMocks()
   })
 
@@ -182,11 +240,11 @@ describe('PortalOpenApiClient', () => {
     expect(() => new PortalOpenApiClient({ ...config, tokenSkewSeconds: -1 })).toThrow(/tokenSkewSeconds must be non-negative/)
 
     const client = new PortalOpenApiClient(config)
-    await expect(client.getMachineToken('' as typeof PORTAL_OPEN_API_READ_SCOPE)).rejects.toMatchObject({
+    await expect(client.getMachineToken('' as typeof ROLES_READ_SCOPE)).rejects.toMatchObject({
       name: 'PortalOpenApiTokenError',
       code: 'invalid_scope',
     })
-    await expect(client.getMachineToken('openid' as typeof PORTAL_OPEN_API_READ_SCOPE)).rejects.toMatchObject({
+    await expect(client.getMachineToken('openid' as typeof ROLES_READ_SCOPE)).rejects.toMatchObject({
       name: 'PortalOpenApiTokenError',
       code: 'invalid_scope',
     })
@@ -198,6 +256,9 @@ describe('PortalOpenApiClient', () => {
     const react = await import('../../../react/src/index.ts') as Record<string, unknown>
 
     expect(server.PortalOpenApiClient).toBe(PortalOpenApiClient)
+    expect(server).not.toHaveProperty('PORTAL_OPEN_API_READ_SCOPE')
+    expect(server).not.toHaveProperty('PORTAL_OPEN_API_WRITE_SCOPE')
+    expect(PortalOpenApiClient.prototype).not.toHaveProperty('requestJson')
     expect(server.IamClient).toBeDefined()
     expect(root.PortalOpenApiClient).toBeUndefined()
     expect(root.IamClient).toBeUndefined()
@@ -233,26 +294,26 @@ describe('PortalOpenApiClient', () => {
           'Content-Type': 'application/x-www-form-urlencoded',
           Authorization: 'Basic bTJtLWNsaWVudDptMm0tc2VjcmV0',
         })
-        expect(init?.body).toBe('grant_type=client_credentials&scope=portal%3Aopenapi%3Aread')
+        expect(await new Response(init?.body).text()).toBe('grant_type=client_credentials&scope=roles%3Aread')
         return jsonResponse({
           access_token: 'read-token',
           token_type: 'Bearer',
           expires_in: 3600,
-          scope: PORTAL_OPEN_API_READ_SCOPE,
+          scope: ROLES_READ_SCOPE,
         })
       }
 
-      expect(url).toBe('https://portal.example.com/open/v1/roles')
+      expect(url).toBe('https://portal.example.com/open/v1/roles?page=0&size=20')
       expect(init?.method).toBe('GET')
       expect(init?.headers).toEqual({ Authorization: 'Bearer read-token' })
-      return jsonResponse([{ id: 'role-1', key: 'admin' }])
+      return jsonResponse(rolesPage)
     })
     globalThis.fetch = fetchMock
 
     const client = new PortalOpenApiClient(config)
-    const roles = await client.requestJson<Array<{ id: string; key: string }>>('GET', '/open/v1/roles')
+    const roles = await client.listRoles()
 
-    expect(roles).toEqual([{ id: 'role-1', key: 'admin' }])
+    expect(roles).toEqual({ ...rolesPage, content: [{ ...role, etag: '' }] })
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
@@ -262,11 +323,11 @@ describe('PortalOpenApiClient', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url === 'https://auth.example.com/oauth2/token') {
-        const body = new URLSearchParams(init?.body as string)
+        const body = new URLSearchParams(await new Response(init?.body).text())
         const scope = body.get('scope')
         tokenScopes.push(scope ?? '')
         return jsonResponse({
-          access_token: scope === PORTAL_OPEN_API_READ_SCOPE ? 'read-token' : 'write-token',
+          access_token: scope === ROLES_READ_SCOPE ? 'read-token' : 'write-token',
           token_type: 'Bearer',
           expires_in: 3600,
           scope,
@@ -279,17 +340,18 @@ describe('PortalOpenApiClient', () => {
       expect(headers['X-IAM-Client-Id']).toBeUndefined()
       expect(headers['X-Application-Id']).toBeUndefined()
       expect(headers['X-App-Key']).toBeUndefined()
-      return jsonResponse({ ok: true })
+      if (init?.method === 'POST') return jsonResponse(role, 201, { ETag: '"1"' })
+      return jsonResponse(rolesPage)
     })
     globalThis.fetch = fetchMock
 
     const client = new PortalOpenApiClient(config)
-    await client.requestJson('GET', '/open/v1/roles')
-    await client.requestJson('GET', '/open/v1/roles')
-    await client.requestJson('POST', '/open/v1/roles', { key: 'admin' })
-    await client.requestJson('POST', '/open/v1/roles', { key: 'editor' })
+    await client.listRoles()
+    await client.listRoles()
+    await client.createRole({ key: 'admin', name: 'Admin' })
+    await client.createRole({ key: 'editor', name: 'Editor' })
 
-    expect(tokenScopes).toEqual([PORTAL_OPEN_API_READ_SCOPE, PORTAL_OPEN_API_WRITE_SCOPE])
+    expect(tokenScopes).toEqual([ROLES_READ_SCOPE, ROLES_WRITE_SCOPE])
     expect(portalAuthHeaders).toEqual([
       'Bearer read-token',
       'Bearer read-token',
@@ -303,7 +365,7 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url === 'https://auth.example.com/oauth2/token') {
-        const body = new URLSearchParams(init?.body as string)
+        const body = new URLSearchParams(await new Response(init?.body).text())
         const scope = body.get('scope') ?? ''
         tokenScopes.push(scope)
         return jsonResponse({
@@ -313,14 +375,14 @@ describe('PortalOpenApiClient', () => {
           scope,
         })
       }
-      return jsonResponse({ ok: true })
+      return jsonResponse(rolesPage)
     })
 
     const client = new PortalOpenApiClient({ ...config, tokenSkewSeconds: 2 })
-    await client.requestJson('GET', '/open/v1/roles')
-    await client.requestJson('GET', '/open/v1/roles')
+    await client.listRoles()
+    await client.listRoles()
 
-    expect(tokenScopes).toEqual([PORTAL_OPEN_API_READ_SCOPE, PORTAL_OPEN_API_READ_SCOPE])
+    expect(tokenScopes).toEqual([ROLES_READ_SCOPE, ROLES_READ_SCOPE])
   })
 
   it('normalizes token endpoint invalid_scope invalid_client and missing bearer responses', async () => {
@@ -330,7 +392,7 @@ describe('PortalOpenApiClient', () => {
       error: 'invalid_scope',
       error_description: 'scope is required',
     }, 400))
-    await expect(client.getMachineToken(PORTAL_OPEN_API_READ_SCOPE)).rejects.toMatchObject({
+    await expect(client.getMachineToken(ROLES_READ_SCOPE)).rejects.toMatchObject({
       name: 'PortalOpenApiTokenError',
       status: 400,
       code: 'invalid_scope',
@@ -342,7 +404,7 @@ describe('PortalOpenApiClient', () => {
       error: 'invalid_client',
       error_description: 'bad credentials',
     }, 401))
-    await expect(client.getMachineToken(PORTAL_OPEN_API_READ_SCOPE)).rejects.toMatchObject({
+    await expect(client.getMachineToken(ROLES_READ_SCOPE)).rejects.toMatchObject({
       name: 'PortalOpenApiTokenError',
       status: 401,
       code: 'invalid_client',
@@ -353,9 +415,9 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({
       token_type: 'Bearer',
       expires_in: 3600,
-      scope: PORTAL_OPEN_API_READ_SCOPE,
+      scope: ROLES_READ_SCOPE,
     }))
-    await expect(client.getMachineToken(PORTAL_OPEN_API_READ_SCOPE)).rejects.toMatchObject({
+    await expect(client.getMachineToken(ROLES_READ_SCOPE)).rejects.toMatchObject({
       name: 'PortalOpenApiTokenError',
       code: 'missing_bearer_token',
     })
@@ -369,7 +431,7 @@ describe('PortalOpenApiClient', () => {
           access_token: 'read-token',
           token_type: 'Bearer',
           expires_in: 3600,
-          scope: PORTAL_OPEN_API_READ_SCOPE,
+          scope: ROLES_READ_SCOPE,
         })
       }
       return jsonResponse({
@@ -380,7 +442,7 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = fetchMock
 
     const client = new PortalOpenApiClient(config)
-    await expect(client.requestJson('GET', '/open/v1/roles')).rejects.toMatchObject({
+    await expect(client.listRoles()).rejects.toMatchObject({
       name: 'PortalOpenApiError',
       status: 403,
       code: 'OPEN_API_SCOPE_INSUFFICIENT',
@@ -388,16 +450,77 @@ describe('PortalOpenApiClient', () => {
     })
   })
 
-  it('rejects non-Portal Open API paths before sending a request', async () => {
+  it('rejects retired and invalid scopes or paths before any request', async () => {
     const client = new PortalOpenApiClient(config)
     globalThis.fetch = vi.fn()
-
-    await expect(client.requestJson('GET', '/api/v1/users')).rejects.toBeInstanceOf(PortalOpenApiError)
-    await expect(client.requestJson('HEAD' as never, '/open/v1/roles')).rejects.toMatchObject({
-      name: 'PortalOpenApiError',
-      code: 'invalid_portal_method',
-    })
+    for (const scope of ['portal:openapi:read', 'portal:openapi:write', 'roles:read roles:write', '', 'unknown', null]) {
+      await expect(client.getMachineToken(scope as never)).rejects.toMatchObject({ code: 'invalid_scope' })
+      expect(() => client.clearTokenCache(scope as never)).toThrow(expect.objectContaining({ code: 'invalid_scope' }))
+    }
+    await expect(client.getRole('/api/v1/users')).rejects.toBeInstanceOf(PortalOpenApiError)
     expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+
+  it.each([ROLES_READ_SCOPE, 'users:read', 'role_assignments:read', ORGANIZATION_MEMBERS_READ_SCOPE,
+    ORGANIZATION_MEMBERS_WRITE_SCOPE] as const)('rejects ambiguous %s grants and recovers with fresh issuance', async scope => {
+    const good = { access_token: 'fixture', token_type: 'Bearer', expires_in: 3600, scope }
+    const invalid = [
+      ...[null, '', 42, [scope], scope + ' ', 'other', scope + ' ' + scope, scope + ' roles:write'].map(scope => ({ ...good, scope })),
+      ...['error', 'error_description', 'error_uri'].map(field => ({ ...good, [field]: null })),
+      ...[0, -1, '60', null, Number.MAX_SAFE_INTEGER].map(expires_in => ({ ...good, expires_in })),
+    ]
+    const queue = vi.fn<typeof fetch>()
+    globalThis.fetch = queue
+    const client = new PortalOpenApiClient(config)
+    for (const body of invalid) {
+      queue.mockResolvedValueOnce(jsonResponse(body, 200, { 'Retry-After': '3' }))
+      await expect(client.getMachineToken(scope)).rejects.toMatchObject({
+        name: 'PortalOpenApiTokenError', status: 200, details: undefined, retryAfter: '3',
+      })
+    }
+    const hint = { 'Retry-After': '7' }
+    const failures = [
+      new Response('{"scope":null,' + JSON.stringify(good).slice(1), { headers: { 'Content-Type': 'application/json', ...hint } }),
+      jsonResponse(good, 200, { 'Content-Type': 'text/plain', ...hint }),
+      jsonResponse(good, 201, hint),
+    ]
+    for (const response of failures) {
+      queue.mockResolvedValueOnce(response)
+      await expect(client.getMachineToken(scope)).rejects.toMatchObject({
+        code: 'invalid_token_response', status: response.status, retryAfter: '7', details: undefined,
+      })
+    }
+    queue.mockResolvedValueOnce(jsonResponse({ ...good, scope: undefined, extension: true }))
+    if (scope !== ROLES_READ_SCOPE) {
+      await expect(client.getMachineToken(scope)).rejects.toMatchObject({ code: 'invalid_scope' })
+      queue.mockResolvedValueOnce(jsonResponse({ ...good, extension: true }))
+    }
+    const token = await client.getMachineToken(scope)
+    token.accessToken = 'changed'
+    await expect(client.getMachineToken(scope)).resolves.toMatchObject({ accessToken: 'fixture', scope })
+    expect(queue).toHaveBeenCalledTimes(invalid.length + failures.length + (scope === ROLES_READ_SCOPE ? 1 : 2))
+  })
+
+  it('preserves safe issuance hints and status through read failures without sending a resource request', async () => {
+    const queue = vi.fn<typeof fetch>()
+    globalThis.fetch = queue
+    const client = new PortalOpenApiClient(config)
+    const broken = new Response(new ReadableStream({ start(controller) { controller.error(new Error('private-detail')) } }), {
+      status: 503, headers: { 'Retry-After': '12' },
+    })
+    queue.mockResolvedValueOnce(broken)
+    await expect(client.listRoles()).rejects.toMatchObject({ status: 503, code: 'transport_error', retryAfter: '12', details: undefined })
+    const invalidHints: HeadersInit[] = [{}, { 'Retry-After': '2147483648' }, { 'Retry-After': '3private-detail' }]
+    for (const headers of invalidHints) {
+      queue.mockResolvedValueOnce(jsonResponse({ error_description: 'private-detail' }, 200, headers))
+      await expect(client.listRoles()).rejects.toMatchObject({
+        status: 200, code: 'invalid_token_response', retryAfter: undefined, details: undefined, message: 'Invalid machine token response',
+      })
+    }
+    expect(queue.mock.calls.map(([url]) => url)).toEqual(Array(4).fill('https://auth.example.com/oauth2/token'))
+    queue.mockResolvedValueOnce(tokenResponse(ROLES_READ_SCOPE)).mockResolvedValueOnce(jsonResponse(rolesPage))
+    await expect(client.listRoles()).resolves.toEqual({ content: [{ ...role, etag: '' }], page: rolesPage.page })
+    expect(queue).toHaveBeenCalledTimes(6)
   })
 
   it('uses exact registration-grant scopes and rejects malformed one-time proof responses', async () => {
@@ -405,9 +528,9 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/oauth2/token')) {
-        const scope = new URLSearchParams(init?.body as string).get('scope') ?? ''
+        const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope') ?? ''
         scopes.push(scope)
-        return jsonResponse({ access_token: scope, token_type: 'Bearer', expires_in: 3600, scope })
+        return jsonResponse({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600, scope })
       }
       if (url.includes('/redemptions')) return jsonResponse({ content: [], page: { size: 20, number: 0, totalElements: 0, totalPages: 0 } })
       if (init?.method === 'POST') return jsonResponse({ grant: { type: 'EMAIL_LINK' }, registrationGrantToken: 'one', registrationAccessCode: 'two' })
@@ -424,7 +547,7 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/oauth2/token')) {
-        expect(new URLSearchParams(init?.body as string).get('scope')).toBe(REGISTRATION_GRANTS_READ_SCOPE)
+        expect(new URLSearchParams(await new Response(init?.body).text()).get('scope')).toBe(REGISTRATION_GRANTS_READ_SCOPE)
         return tokenResponse(REGISTRATION_GRANTS_READ_SCOPE)
       }
       expect(url).toBe('https://portal.example.com/open/v1/registration-grants?type=ORG_INVITATION&status=ACTIVE&search=a%2Bb+%26+c&page=2&size=25')
@@ -445,12 +568,12 @@ describe('PortalOpenApiClient', () => {
   ] as const)('accepts %s create response when the other proof is null', async (type, proofField, absentProofField) => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes('/oauth2/token')) {
-        expect(new URLSearchParams(init?.body as string).get('scope')).toBe(REGISTRATION_GRANTS_WRITE_SCOPE)
+        expect(new URLSearchParams(await new Response(init?.body).text()).get('scope')).toBe(REGISTRATION_GRANTS_WRITE_SCOPE)
         return tokenResponse(REGISTRATION_GRANTS_WRITE_SCOPE)
       }
       expect(init?.method).toBe('POST')
       expect(init?.headers).toMatchObject({ 'Content-Type': 'application/json' })
-      expect(init?.body).toBe(JSON.stringify({ type }))
+      expect(await new Response(init?.body).text()).toBe(JSON.stringify({ type }))
       return jsonResponse({ grant: grant(type), secretAlreadyIssued: false, registrationInvitationUrl: type === 'EMAIL_LINK' ? 'https://auth.example.com/invitation?token=fake-one-time-proof' : null, [proofField]: 'fake-one-time-proof', [absentProofField]: null }, 201)
     })
 
@@ -485,10 +608,11 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/oauth2/token')) {
-        const scope = new URLSearchParams(init?.body as string).get('scope') ?? ''
+        const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope') ?? ''
         return tokenResponse(scope)
       }
-      requests.push({ url, init })
+      const data = await new Response(init?.body).text()
+      requests.push({ url, init: { ...init, body: data || undefined } })
       if (url.includes('/redemptions')) return jsonResponse({ content: [], page: page() })
       return jsonResponse(grant('ORG_INVITATION'))
     })
@@ -536,7 +660,7 @@ describe('PortalOpenApiClient', () => {
     const scopes: string[] = []
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!String(input).includes('/oauth2/token')) throw new Error('unexpected resource request')
-      const scope = new URLSearchParams(init?.body as string).get('scope') ?? ''
+      const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope') ?? ''
       scopes.push(scope)
       return tokenResponse(scope)
     })
@@ -565,7 +689,7 @@ describe('PortalOpenApiClient', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/oauth2/token')) {
-        const scope = new URLSearchParams(init?.body as string).get('scope') ?? ''
+        const scope = new URLSearchParams(await new Response(init?.body).text()).get('scope') ?? ''
         scopes.push(scope)
         return tokenResponse(scope)
       }

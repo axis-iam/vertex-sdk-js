@@ -1,18 +1,16 @@
-import { isInstant } from './authorization-error.js'
-import { exactRecord } from './iam-client.js'
+import { isInstant, isRecord } from './authorization-error.js'
+import { exactRecord, parseStrictJSON } from './iam-client.js'
 import { parseManagementJson, sendOrganizationRequest } from './organization-http.js'
 import { PortalOpenApiError, PortalOpenApiTokenError } from './portal-open-api-error.js'
 import { parseRoleAssignmentPage, roleAssignmentQuery, type RoleAssignmentListOptions, type RoleAssignmentPage } from './role-assignments.js'
 import { MAX_PAGE_INT, springPageMetadata } from './spring-page.js'
 import type { DirectoryRequest } from './user-directory-transport.js'
-import { checkDirectoryEndpoint, directoryRequest, directoryToken, USERS_READ_SCOPE } from './user-directory-http.js'
+import { checkDirectoryEndpoint, directoryRequest, parseMachineToken, parseRetryAfter, USERS_READ_SCOPE } from './user-directory-http.js'
 import { directoryId, directoryIds, directorySearch, isUserStatus, parseUserBatch, parseUserPage, parseUserSummary } from './user-directory.js'
 import type { UserBatchGetResponse, UserDirectoryRequestOptions, UserPage, UserSearchOptions, UserStatus, UserSummary } from './user-directory.js'
 
 export { PortalOpenApiError, PortalOpenApiTokenError, USERS_READ_SCOPE }
 
-export const PORTAL_OPEN_API_READ_SCOPE = 'portal:openapi:read'
-export const PORTAL_OPEN_API_WRITE_SCOPE = 'portal:openapi:write'
 export const REGISTRATION_GRANTS_READ_SCOPE = 'registration_grants:read'
 export const REGISTRATION_GRANTS_WRITE_SCOPE = 'registration_grants:write'
 export const REGISTRATION_GRANTS_REDEMPTIONS_READ_SCOPE = 'registration_grants:redemptions:read'
@@ -34,8 +32,6 @@ export const USER_ROLES_WRITE_SCOPE = 'user_roles:write'
 
 export type PortalOpenApiScope =
   | typeof USERS_READ_SCOPE
-  | typeof PORTAL_OPEN_API_READ_SCOPE
-  | typeof PORTAL_OPEN_API_WRITE_SCOPE
   | typeof REGISTRATION_GRANTS_READ_SCOPE
   | typeof REGISTRATION_GRANTS_WRITE_SCOPE
   | typeof REGISTRATION_GRANTS_REDEMPTIONS_READ_SCOPE
@@ -55,7 +51,7 @@ export type PortalOpenApiScope =
   | typeof USER_ROLES_READ_SCOPE
   | typeof USER_ROLES_WRITE_SCOPE
 
-export type PortalOpenApiMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+type PortalOpenApiMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
 export interface PortalOpenApiClientConfig {
   /** IAM issuer/auth server base URL. Tokens are requested from `${issuer}/oauth2/token`. */
@@ -339,21 +335,10 @@ export interface UserRoleAssignmentPage { content: UserRoleAssignment[]; page: A
 export interface CreateUserRoleInput { roleId: string; condition?: UserRoleCondition | null }
 export interface UpdateUserRoleInput { condition: UserRoleCondition | null }
 
-interface TokenResponse {
-  access_token?: string
-  token_type?: string
-  expires_in?: number
-  scope?: string
-  error?: string
-  error_description?: string
-}
-
 const DEFAULT_TIMEOUT_MS = 5_000
 const DEFAULT_TOKEN_SKEW_SECONDS = 30
 const SUPPORTED_SCOPES = new Set<PortalOpenApiScope>([
   USERS_READ_SCOPE,
-  PORTAL_OPEN_API_READ_SCOPE,
-  PORTAL_OPEN_API_WRITE_SCOPE,
   REGISTRATION_GRANTS_READ_SCOPE,
   REGISTRATION_GRANTS_WRITE_SCOPE,
   REGISTRATION_GRANTS_REDEMPTIONS_READ_SCOPE,
@@ -369,7 +354,6 @@ const SUPPORTED_SCOPES = new Set<PortalOpenApiScope>([
   ROLE_ASSIGNMENTS_READ_SCOPE,
   USER_ROLES_READ_SCOPE, USER_ROLES_WRITE_SCOPE,
 ])
-const SUPPORTED_METHODS = new Set<PortalOpenApiMethod>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const PORTAL_ERROR_CODES = new Set([
   'OPEN_API_SCOPE_INSUFFICIENT',
   'OPEN_API_MACHINE_TOKEN_REQUIRED',
@@ -403,10 +387,10 @@ export class PortalOpenApiClient {
     if (!config.clientId?.trim() || !config.clientSecret?.trim()) {
       throw new Error('PortalOpenApiClient requires M2M clientId and clientSecret')
     }
-    if (config.timeoutMs !== undefined && config.timeoutMs <= 0) {
+    if (config.timeoutMs !== undefined && (!Number.isFinite(config.timeoutMs) || config.timeoutMs <= 0)) {
       throw new Error('PortalOpenApiClient timeoutMs must be positive')
     }
-    if (config.tokenSkewSeconds !== undefined && config.tokenSkewSeconds < 0) {
+    if (config.tokenSkewSeconds !== undefined && (!Number.isFinite(config.tokenSkewSeconds) || config.tokenSkewSeconds < 0)) {
       throw new Error('PortalOpenApiClient tokenSkewSeconds must be non-negative')
     }
 
@@ -416,15 +400,6 @@ export class PortalOpenApiClient {
     this.clientSecret = config.clientSecret
     this.tokenSkewSeconds = config.tokenSkewSeconds ?? DEFAULT_TOKEN_SKEW_SECONDS
     this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  }
-
-  async requestJson<T>(method: PortalOpenApiMethod, path: string, body?: unknown): Promise<T> {
-    const normalizedMethod = method.toUpperCase() as PortalOpenApiMethod
-    if (!SUPPORTED_METHODS.has(normalizedMethod)) {
-      throw new PortalOpenApiError(`Unsupported Portal Open API method: ${method}`, 0, 'invalid_portal_method', { method })
-    }
-    const scope = scopeForMethod(normalizedMethod)
-    return this.requestJsonWithScope(method, path, scope, body)
   }
 
   /** Read the current application user. An invisible user raises a 404. */
@@ -446,7 +421,6 @@ export class PortalOpenApiClient {
   }
 
   private async readDirectory<T>(path: string, signal: AbortSignal | undefined, decode: (body: unknown) => T, userIds?: string[]): Promise<T> {
-    checkDirectoryEndpoint(this.portalEndpoint)
     const token = await this.machineToken(USERS_READ_SCOPE, signal)
     const headers: Record<string, string> = { Authorization: 'Bearer ' + token.accessToken, Accept: 'application/json' }
     const init: DirectoryRequest = { method: 'GET', headers, signal }
@@ -636,7 +610,6 @@ export class PortalOpenApiClient {
 
   private async memberRequest<T>(path: string, decode: (body: unknown) => T,
     change?: { role: OrganizationMemberRole; headers: Record<string, string> }): Promise<T> {
-    checkDirectoryEndpoint(this.portalEndpoint)
     const scope = change ? ORGANIZATION_MEMBERS_WRITE_SCOPE : ORGANIZATION_MEMBERS_READ_SCOPE
     const headers = await this.portalHeaders(scope, change?.headers)
     headers.Accept = 'application/json'
@@ -717,7 +690,6 @@ export class PortalOpenApiClient {
   /** Read one page of assignments in Portal order. Membership and effective access require separate checks. */
   async listRoleAssignments(roleId: string, options: RoleAssignmentListOptions = {}): Promise<RoleAssignmentPage> {
     const query = roleAssignmentQuery(roleId, options)
-    checkDirectoryEndpoint(this.portalEndpoint)
     const token = await this.machineToken(ROLE_ASSIGNMENTS_READ_SCOPE, query.signal)
     const headers = { Authorization: 'Bearer ' + token.accessToken, Accept: 'application/json' }
     return directoryRequest('assignment', this.portalUrl(query.path), { method: 'GET', headers, signal: query.signal },
@@ -797,7 +769,6 @@ export class PortalOpenApiClient {
 
   private async organizationJson(method: DirectoryRequest['method'], path: string, scope: PortalOpenApiScope,
     options: { body?: unknown; headers?: Record<string, string>; tagged?: boolean; status?: 200 | 201 } = {}) {
-    checkDirectoryEndpoint(this.portalEndpoint)
     const url = this.portalUrl(path)
     const headers = await this.portalHeaders(scope, options.headers)
     headers.Accept = 'application/json'
@@ -855,14 +826,8 @@ export class PortalOpenApiClient {
   private async requestDelete(path: string, scope: PortalOpenApiScope, extraHeaders?: Record<string, string>): Promise<void> {
     const url = this.portalUrl(path)
     const headers = await this.portalHeaders(scope, extraHeaders)
-    const init: RequestInit & { duplex: 'half' } = {
-      method: 'DELETE', headers, redirect: 'manual',
-      // An empty one-shot stream keeps the wire body empty and prevents Node fetch replaying a 421.
-      body: new Blob().stream(),
-      duplex: 'half',
-    }
     await this.withTimeout(async signal => {
-      const response = await fetch(url, { ...init, signal })
+      const response = await portalFetch(url, 'DELETE', headers, signal)
       if (response.status !== 204) throw await this.deleteError(response)
     })
   }
@@ -883,26 +848,12 @@ export class PortalOpenApiClient {
   }
 
   private async requestWithScope(method: PortalOpenApiMethod, path: string, scope: PortalOpenApiScope, body?: unknown, extraHeaders?: Record<string, string>): Promise<Response> {
-    const normalizedMethod = method.toUpperCase() as PortalOpenApiMethod
-    if (!SUPPORTED_METHODS.has(normalizedMethod)) {
-      throw new PortalOpenApiError(`Unsupported Portal Open API method: ${method}`, 0, 'invalid_portal_method', { method })
-    }
     const url = this.portalUrl(path)
     const headers = await this.portalHeaders(scope, extraHeaders)
-    const init: RequestInit = {
-      method: normalizedMethod,
-      headers,
-    }
-
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json'
-      init.body = JSON.stringify(body)
-    }
-
-    const response = await this.withTimeout(signal => fetch(url, { ...init, signal }))
-    if (!response.ok) {
-      throw await this.portalError(response)
-    }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const data = body === undefined ? undefined : JSON.stringify(body)
+    const response = await this.withTimeout(signal => portalFetch(url, method, headers, signal, data))
+    if (!response.ok) throw await this.portalError(response)
     return response
   }
 
@@ -926,6 +877,8 @@ export class PortalOpenApiClient {
 
   private async machineToken(scope: PortalOpenApiScope, signal?: AbortSignal): Promise<PortalOpenApiMachineToken> {
     this.assertSupportedScope(scope)
+    checkDirectoryEndpoint(this.issuer)
+    checkDirectoryEndpoint(this.portalEndpoint)
 
     // Clearing a scope detaches its entry, including any issuance still in flight.
     let entry = this.tokenCache.get(scope)
@@ -943,7 +896,8 @@ export class PortalOpenApiClient {
   }
 
   clearTokenCache(scope?: PortalOpenApiScope): void {
-    if (scope) {
+    if (scope !== undefined) {
+      this.assertSupportedScope(scope)
       this.tokenCache.delete(scope)
       return
     }
@@ -966,47 +920,30 @@ export class PortalOpenApiClient {
     }
     if (scope === USERS_READ_SCOPE || scope === ROLE_ASSIGNMENTS_READ_SCOPE ||
         scope === ORGANIZATION_MEMBERS_READ_SCOPE || scope === ORGANIZATION_MEMBERS_WRITE_SCOPE) {
-      checkDirectoryEndpoint(this.issuer)
-      const token = await directoryRequest('token', url, { ...init, signal }, this.timeoutMs, value => directoryToken(value, scope))
+      const token = await directoryRequest('token', url, { ...init, signal }, this.timeoutMs, value => parseMachineToken(value, scope, 'required'))
       return this.expiringToken(scope, token.accessToken, token.expiresIn)
     }
 
-    const response = await this.withTimeout(signal => fetch(url, { ...init, signal }))
-    const payload = await parseTokenResponse(response)
-    if (!response.ok) {
-      throw new PortalOpenApiTokenError(
-        payload.error_description || payload.error || `Token request failed with HTTP ${response.status}`,
-        payload.error || 'token_request_failed',
-        response.status,
-        payload,
-      )
-    }
-
-    if (!payload.access_token || !payload.access_token.trim()) {
-      throw new PortalOpenApiTokenError('Token response is missing access_token', 'missing_bearer_token', response.status, payload)
-    }
-    if (payload.token_type?.toLowerCase() !== 'bearer') {
-      throw new PortalOpenApiTokenError('Token response is missing bearer token_type', 'missing_bearer_token', response.status, payload)
-    }
-    if (typeof payload.expires_in !== 'number' || !Number.isFinite(payload.expires_in) || payload.expires_in <= 0) {
-      throw new PortalOpenApiTokenError('Token response is missing positive expires_in', 'invalid_token_response', response.status, payload)
-    }
-
-    const responseScopes = new Set((payload.scope ?? scope).split(/\s+/).filter(Boolean))
-    if (!responseScopes.has(scope)) {
-      throw new PortalOpenApiTokenError(`Token response does not include requested scope ${scope}`, 'invalid_scope', response.status, payload)
-    }
-
-    return this.expiringToken(scope, payload.access_token, payload.expires_in)
+    const token = await this.withTimeout(async signal => {
+      let response: Response | undefined
+      try {
+        response = await portalFetch(url, 'POST', init.headers, signal, init.body)
+        return await parseTokenResponse(response, scope)
+      } catch (error) {
+        const retryAfter = parseRetryAfter(response?.headers.get('Retry-After'))
+        if (error instanceof PortalOpenApiTokenError) {
+          throw new PortalOpenApiTokenError(error.message, error.code, response?.status, undefined, retryAfter)
+        }
+        const code = error instanceof Error && error.name === 'AbortError' ? 'request_timeout' : 'transport_error'
+        throw new PortalOpenApiTokenError('Machine token request failed', code, response?.status, undefined, retryAfter)
+      }
+    })
+    return this.expiringToken(scope, token.accessToken, token.expiresIn)
   }
 
   private expiringToken(scope: PortalOpenApiScope, accessToken: string, expiresIn: number): PortalOpenApiMachineToken {
     const ttlMs = Math.max((expiresIn - this.tokenSkewSeconds) * 1000, 0)
-    return {
-      accessToken,
-      scope,
-      expiresAtMs: Date.now() + ttlMs,
-    }
+    return { accessToken, scope, expiresAtMs: Date.now() + ttlMs }
   }
 
   private assertSupportedScope(scope: string): asserts scope is PortalOpenApiScope {
@@ -1014,7 +951,7 @@ export class PortalOpenApiClient {
       throw new PortalOpenApiTokenError('Portal Open API token requests require an explicit scope', 'invalid_scope')
     }
     if (!SUPPORTED_SCOPES.has(scope as PortalOpenApiScope)) {
-      throw new PortalOpenApiTokenError(`Unsupported Portal Open API scope: ${scope}`, 'invalid_scope')
+      throw new PortalOpenApiTokenError('Unsupported Portal Open API scope', 'invalid_scope')
     }
   }
 
@@ -1036,6 +973,10 @@ export class PortalOpenApiClient {
   }
 
   private async portalError(response: Response): Promise<PortalOpenApiError> {
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined)
+      return new PortalOpenApiError('Portal redirect rejected', response.status, 'HTTP_' + response.status)
+    }
     const details = await parseResponseBody(response)
     const code = extractErrorCode(details) ?? `HTTP_${response.status}`
     const message = PORTAL_ERROR_CODES.has(code)
@@ -1503,13 +1444,6 @@ function invalidRegistrationGrantResponse(): PortalOpenApiError {
   return new PortalOpenApiError('Invalid registration grant response', 0, 'invalid_registration_grant_response')
 }
 
-function scopeForMethod(method: PortalOpenApiMethod): PortalOpenApiScope {
-  if (method === 'GET') {
-    return PORTAL_OPEN_API_READ_SCOPE
-  }
-  return PORTAL_OPEN_API_WRITE_SCOPE
-}
-
 function stripTrailingSlash(value: string): string {
   return value.replace(/\/+$/, '')
 }
@@ -1530,12 +1464,39 @@ function encodeBasicAuth(clientId: string, clientSecret: string): string {
   return globalThis.btoa(binary)
 }
 
-async function parseTokenResponse(response: Response): Promise<TokenResponse> {
-  const body = await parseResponseBody(response)
-  if (typeof body === 'object' && body !== null) {
-    return body as TokenResponse
+// Node fetch can replay even a POST on HTTP 421. A one-shot body also covers empty commands.
+function portalFetch(url: string, method: PortalOpenApiMethod, headers: Record<string, string>, signal: AbortSignal, data?: string) {
+  const init: RequestInit & { duplex?: 'half' } = { method, headers, signal, redirect: 'manual', credentials: 'omit' }
+  if (method !== 'GET') {
+    init.body = new Blob(data === undefined ? [] : [data]).stream()
+    init.duplex = 'half'
   }
-  return {}
+  return fetch(url, init)
+}
+
+async function parseTokenResponse(response: Response, scope: PortalOpenApiScope) {
+  const { status } = response
+  const bytes = await response.arrayBuffer()
+  let body: unknown
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    body = parseStrictJSON(text)
+  } catch {
+    // Malformed OAuth errors still carry a status and a retry hint.
+    if (response.ok) throw new PortalOpenApiTokenError('Invalid token response', 'invalid_token_response', status)
+  }
+  if (!response.ok) {
+    if (status >= 400 && isRecord(body) && typeof body.error === 'string' && body.error &&
+        Object.keys(body).every(key => ['error', 'error_description', 'error_uri'].includes(key) && typeof body[key] === 'string')) {
+      const message = typeof body.error_description === 'string' && body.error_description || body.error
+      throw new PortalOpenApiTokenError(message, body.error, status)
+    }
+    throw new PortalOpenApiTokenError('Machine token request failed', 'token_request_failed', status)
+  }
+  if (status !== 200 || response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    throw new PortalOpenApiTokenError('Invalid token response', 'invalid_token_response', status)
+  }
+  return parseMachineToken(body, scope, 'optional')
 }
 
 async function parseResponseBody(response: Response): Promise<unknown> {

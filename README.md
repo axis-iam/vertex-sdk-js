@@ -473,7 +473,7 @@ separate server-only V2 command: `@axis-iam/vertex-codegen upload` obtains an ex
 calls Portal. The compatibility V1 registrar and remote `sync` command remain only pending M7 retirement and are
 not active onboarding paths.
 
-Portal Open API management calls use a different server-side client and a different auth contract. Import `PortalOpenApiClient` from `@axis-iam/vertex/server` only from a server, CLI, or background job with an `M2M` confidential ApplicationClient. It requests an explicit `client_credentials` machine token from `{issuer}/oauth2/token` with `portal:openapi:read` for `GET` calls and `portal:openapi:write` for `POST` / `PUT` / `PATCH` / `DELETE` calls, then sends `Authorization: Bearer <machine_token>` to `iam-portal /open/v1/**`. It does not send Basic Auth, `X-IAM-Client-Id`, `X-Application-Id`, or an internal Application UUID to Portal Open API endpoints.
+Import `PortalOpenApiClient` from `@axis-iam/vertex/server` in a server, CLI or background job. Grant the Application's confidential IAM_MANAGEMENT client the scopes for the operations it calls. The SDK sends Basic client authentication to `{issuer}/oauth2/token` with `grant_type=client_credentials` and one exact scope. Only the resulting Bearer token authenticates requests to Portal.
 
 ```ts
 import { PortalOpenApiClient } from '@axis-iam/vertex/server'
@@ -485,17 +485,17 @@ const portal = new PortalOpenApiClient({
   clientSecret: process.env.IAM_M2M_CLIENT_SECRET!,
 })
 
-const roles = await portal.requestJson<Array<{ id: string; key: string }>>('GET', '/open/v1/roles')
-await portal.requestJson('POST', '/open/v1/roles', { key: 'manager', name: 'Manager' })
+const roles = await portal.listRoles({ page: 0, size: 20 }) // roles:read, returns { content, page }
+await portal.createRole({ key: 'manager', name: 'Manager' }) // roles:write
 ```
 
-No-scope `client_credentials` token requests fail with `invalid_scope` in Axis Vertex. `PortalOpenApiClient` therefore never requests a token without an explicit Portal Open API scope. Read and write machine tokens are cached separately with `expires_in` skew; a read token is never used for writes, and read calls do not silently request write scope. `invalid_scope` means the caller forgot `portal:openapi:read` / `portal:openapi:write` or the M2M client is not allowed to receive that scope. Portal guard failures are normalized as `OPEN_API_MACHINE_TOKEN_REQUIRED`, `OPEN_API_INVALID_AUDIENCE`, or `OPEN_API_SCOPE_INSUFFICIENT`.
+Both `getUser` (GET) and `batchGetUsers` (POST) use `users:read`. Listing role assignments requires `role_assignments:read`. Each client caches tokens separately by scope until expiry minus the configured skew. A missing or unauthorized request scope fails with `invalid_scope`. Inspect `PortalOpenApiError.code` for `OPEN_API_MACHINE_TOKEN_REQUIRED`, `OPEN_API_INVALID_AUDIENCE` or `OPEN_API_SCOPE_INSUFFICIENT`. After restoring a grant, clear that scope with `portal.clearTokenCache('roles:read')` and explicitly repeat the operation.
 
 Do not import `PortalOpenApiClient`, `IamClient`, or `@axis-iam/vertex/server` from browser/React code, and do not pass `clientSecret` to `@axis-iam/vertex-react`.
 
 ### Server Registration Grant Management
 
-Registration Grant management is available only from `@axis-iam/vertex/server`. The M2M client must be explicitly allowed `registration_grants:read`, `registration_grants:write`, and `registration_grants:redemptions:read`; legacy `portal:openapi:*` scopes do not grant this capability.
+Registration Grant management is available only from `@axis-iam/vertex/server`. The M2M client must be explicitly allowed `registration_grants:read`, `registration_grants:write`, and `registration_grants:redemptions:read`.
 
 ```ts
 const created = await portal.createRegistrationGrant({ type: 'EMAIL_LINK', allowedEmail: 'new.user@example.test' }, 'customer-create-command-1')

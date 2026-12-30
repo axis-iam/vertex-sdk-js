@@ -45,9 +45,12 @@ function errorCode(target: Target, status: number, body: unknown): string {
   return 'HTTP_' + status
 }
 
+export function parseRetryAfter(header: string | null | undefined): string | undefined {
+  return header && /^\d{1,10}$/.test(header) && Number(header) <= 2_147_483_647 ? header : undefined
+}
+
 function failure(target: Target, code: string, response?: DirectoryResponse) {
-  const header = response?.retryAfter
-  const retry = header && /^\d{1,10}$/.test(header) && Number(header) <= 2_147_483_647 ? header : undefined
+  const retry = parseRetryAfter(response?.retryAfter)
   if (target === 'token') return new PortalOpenApiTokenError('Machine token request failed', code, response?.status, undefined, retry)
   if (code === protocolErrors.member) {
     return new PortalOpenApiError('Invalid organization management response', 0, code)
@@ -128,7 +131,7 @@ export async function directoryRequest<T>(target: Target, url: string, init: Dir
   try {
     return decode(body)
   } catch (error) {
-    if (error instanceof PortalOpenApiTokenError) throw error
+    if (error instanceof PortalOpenApiTokenError) throw failure(target, error.code, response)
     throw failure(target, protocolError, response)
   }
 }
@@ -139,15 +142,21 @@ function parseResponse(text: string, target: Target, success: boolean): unknown 
   return parseStrictJSON(text)
 }
 
-export function directoryToken(body: unknown, expectedScope: string) {
-  if (!isRecord(body) || 'error' in body || 'error_description' in body || 'error_uri' in body ||
-      typeof body.access_token !== 'string' || !/^[a-zA-Z0-9._~+/-]+=*$/.test(body.access_token) ||
-      typeof body.token_type !== 'string' || body.token_type.toLowerCase() !== 'bearer' ||
-      typeof body.expires_in !== 'number' || !Number.isSafeInteger(body.expires_in) || body.expires_in <= 0 ||
-      !Number.isSafeInteger(body.expires_in * 1000 + Date.now())) {
-    throw new TypeError('Invalid machine token response')
+export function parseMachineToken(body: unknown, expectedScope: string, echo: 'required' | 'optional') {
+  if (!isRecord(body) || 'error' in body || 'error_description' in body || 'error_uri' in body) {
+    throw new PortalOpenApiTokenError('Invalid machine token response', 'invalid_token_response', 200)
   }
-  if (body.scope !== expectedScope) {
+  if (typeof body.access_token !== 'string' || !/^[a-zA-Z0-9._~+/-]+=*$/.test(body.access_token) ||
+      typeof body.token_type !== 'string' || body.token_type.toLowerCase() !== 'bearer') {
+    const code = echo === 'required' ? 'invalid_token_response' : 'missing_bearer_token'
+    throw new PortalOpenApiTokenError('Expected a bearer token', code, 200)
+  }
+  if (typeof body.expires_in !== 'number' || !Number.isFinite(body.expires_in) || body.expires_in <= 0 ||
+      body.expires_in * 1000 > Number.MAX_SAFE_INTEGER - Date.now() ||
+      (echo === 'required' && !Number.isSafeInteger(body.expires_in))) {
+    throw new PortalOpenApiTokenError('Invalid token lifetime', 'invalid_token_response', 200)
+  }
+  if ((echo === 'required' || 'scope' in body) && body.scope !== expectedScope) {
     throw new PortalOpenApiTokenError('Expected the requested scope', 'invalid_scope', 200)
   }
   return { accessToken: body.access_token, expiresIn: body.expires_in }
