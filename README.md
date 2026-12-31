@@ -31,11 +31,18 @@ See the [current integration map](docs/current-integration.md) for authenticatio
 Import `PermissionManifestClient` only from `@axis-iam/vertex/server` and pass an explicit structured manifest,
 separate issuer/Portal endpoints, and an M2M client persisted with `permissions:sync`. Startup defaults to
 `DISABLED`; CI validate and deployment upsert are explicit, and development requires `FAIL_FAST` or `CONTINUE`.
-Nest uses `permissionManifest: { portalApiEndpoint, manifest, startup }`; legacy startup registration and regex
-upload are retired. Codegen upload consumes structured JSON. Commands share three attempts and fifteen seconds
-across issuer and Portal. Observer events contain only mode/outcome/status/duration.
-Disabled startup returns `{ networkAttempted: false, continued: false, result: null }`; development `CONTINUE`
-always emits a redacted event and cannot silently swallow failure.
+Nest uses `permissionManifest: { portalApiEndpoint, manifest, startup }`. Codegen upload consumes structured JSON.
+Each command shares three HTTP attempts and fifteen seconds across issuer, Portal and retry waits. Each attempt
+includes reading the body and lasts at most five seconds. Upsert retries send the same body and idempotency key.
+Results match every submitted key in sorted order. Each validation conflict has matching drift for that key.
+A successful upsert is conflict-free. Drift may also include undeclared keys. A missing code origin
+appears as `CODE_PROVENANCE_MISSING` in the conflict reason and drift kind.
+
+Disabled startup returns `{ networkAttempted: false, continued: false, result: null }`. Each accepted command
+reports mode, outcome, status and duration once to its observer. Development `CONTINUE` requires a redacted
+error notification with a known code or a redacted error category. `networkAttempted` tracks whether this startup
+entered fetch, including sends that failed immediately. Keep both callbacks brief. The SDK ignores callback exceptions and observes rejected promises
+without waiting for completion. Synchronous work blocks the host event loop.
 
 ## Which JS surface should I use?
 

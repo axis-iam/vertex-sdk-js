@@ -84,6 +84,40 @@ entry point to inspect `kind` (`http` or `protocol`) and `status`. HTTP failures
 `TimeoutError`. Invalid input and network failures raise `TypeError`. After recovery, obtain a
 fresh decision before proceeding.
 
+## Permission manifest synchronization (server only)
+
+Use a confidential client with the exact `permissions:sync` grant. Supply separate issuer and Portal endpoints.
+Run validation in CI and upsert during deployment with a stable key for this operation.
+
+```ts
+import { PermissionManifestClient, type PermissionManifestClientConfig, type PermissionManifest } from '@axis-iam/vertex/server'
+
+export async function preview(config: PermissionManifestClientConfig, manifest: PermissionManifest) {
+  const client = new PermissionManifestClient(config)
+  const result = await client.validate(manifest)
+  return result.drift.filter(item => item.kind === 'CODE_PROVENANCE_MISSING').map(item => item.key)
+}
+
+export async function deploy(config: PermissionManifestClientConfig, manifest: PermissionManifest, key: string) {
+  return new PermissionManifestClient(config).upsert(manifest, key)
+}
+```
+
+Each result corresponds to one declared key in sorted order. Each validation conflict matches a drift entry by
+key, reason and source. Only undeclared CODE permissions can appear as `ABSENT_DECLARATION`. An applied write
+with conflicts raises `INVALID_MANIFEST_RESPONSE`.
+Token requests and submissions share three attempts, five seconds per attempt including body reads, and fifteen
+seconds overall including backoff. Shorter configured limits apply. Validation sends no idempotency key. Upsert
+reuses its key and bytes on retry. Pass `{ signal }` as the final argument to cancel either operation.
+`clearTokenCache()` detaches pending issuances from the cache. An observer receives one outcome for each accepted
+command. Its exceptions and rejected promises leave that outcome intact. Schedule slow work outside the callback
+because synchronous code blocks the event loop.
+
+`runPermissionManifestStartup` reports `networkAttempted` per invocation. It becomes true on entry to fetch,
+even when the transport throws. Local validation failures and cancellation before the first send report false
+under development `CONTINUE`. The required `onContinueError` callback receives mode, outcome, status and a
+known code. Unrecognized server codes map to `INVALID_ERROR_RESPONSE` in this notification.
+
 ## Application user directory (server only)
 
 Grant an IAM_MANAGEMENT machine client `users:read` for the target Application. Keep the secret

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 
 import {
@@ -12,6 +12,10 @@ const nullManifest = {
   manifestId: 'orders-api',
   revision: 'git:abc123',
   permissions: [{ resource: 'posts', action: 'read', name: 'Read posts', description: null }],
+}
+
+function ticket(fields: Record<string, unknown> = {}) {
+  return Response.json({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync', ...fields })
 }
 
 const sharedFixture = JSON.parse(readFileSync(new URL('../../../../testdata/permission-manifest-vectors.json', import.meta.url), 'utf8')) as {
@@ -46,7 +50,7 @@ describe('permission manifest synchronization', () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
       .mockResolvedValueOnce(new Response('{}', { status: 503 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'sensitive-bearer', token_type: 'Bearer', expires_in: 60, scope: 'wrong' }), { status: 200 }))
+      .mockResolvedValueOnce(ticket({ access_token: 'sensitive-bearer', scope: 'wrong' }))
     vi.stubGlobal('fetch', fetchMock)
     const client = new PermissionManifestClient({ issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret', maxRetryDelayMs: 1, observer: event => observations.push(event) })
     const error = await client.validate(nullManifest).catch((value: unknown) => value) as PermissionManifestError
@@ -62,7 +66,7 @@ describe('permission manifest synchronization', () => {
     const unavailable = JSON.stringify({ status: 503, error: 'UNAVAILABLE', message: 'down', timestamp: '2026-07-17T00:00:00Z' })
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(unavailable, { status: 503 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 }))
+      .mockResolvedValueOnce(ticket())
       .mockResolvedValueOnce(new Response(unavailable, { status: 503 }))
     vi.stubGlobal('fetch', fetchMock)
     const client = new PermissionManifestClient({ issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret', maxRetryDelayMs: 1 })
@@ -77,7 +81,7 @@ describe('permission manifest synchronization', () => {
 
   it('rejects a success response missing required fields', async () => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 }))
+      .mockResolvedValueOnce(ticket())
       .mockResolvedValueOnce(new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     const client = new PermissionManifestClient({ issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret' })
@@ -89,10 +93,10 @@ describe('permission manifest synchronization', () => {
 
   it('returns the stable typed error when only counts is missing', async () => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 }))
-      .mockImplementationOnce((_url: string, init: RequestInit) => {
-        const request = JSON.parse(String(init.body)) as Record<string, unknown>
-        return Promise.resolve(new Response(JSON.stringify({ mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [], drift: [] }), { status: 200 }))
+      .mockResolvedValueOnce(ticket())
+      .mockImplementationOnce(async (_url: string, init: RequestInit) => {
+        const request = await new Response(init.body).json() as Record<string, unknown>
+        return Promise.resolve(new Response(JSON.stringify({ mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [{ key: 'posts:read', operation: 'UNCHANGED', reason: 'DECLARATION_ACCEPTED' }], drift: [] }), { status: 200 }))
       })
     vi.stubGlobal('fetch', fetchMock)
     const client = new PermissionManifestClient({ issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret' })
@@ -106,19 +110,18 @@ describe('permission manifest synchronization', () => {
     'item.key', 'item.operation', 'item.reason', 'drift.key', 'drift.kind', 'drift.source',
   ])('maps missing required response field %s to INVALID_MANIFEST_RESPONSE', async (missing) => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 }))
-      .mockImplementationOnce((_url: string, init: RequestInit) => {
-        const request = JSON.parse(String(init.body)) as Record<string, unknown>
-        const counts: Record<string, unknown> = { created: 0, updated: 0, unchanged: 0, resurrected: 0, conflict: 0, drift: 0 }
-        const result: Record<string, unknown> = { mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [], drift: [], counts }
+      .mockResolvedValueOnce(ticket())
+      .mockImplementationOnce(async (_url: string, init: RequestInit) => {
+        const request = await new Response(init.body).json() as Record<string, unknown>
+        const counts: Record<string, unknown> = { created: 0, updated: 0, unchanged: 1, resurrected: 0, conflict: 0, drift: 0 }
+        const result: Record<string, unknown> = { mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [{ key: 'posts:read', operation: 'UNCHANGED', reason: 'DECLARATION_ACCEPTED' }], drift: [], counts }
         if (missing.startsWith('counts.')) delete counts[missing.slice('counts.'.length)]
         else if (missing.startsWith('item.')) {
           const item: Record<string, unknown> = { key: 'posts:read', operation: 'UNCHANGED', reason: 'DECLARATION_ACCEPTED' }
           delete item[missing.slice('item.'.length)]
           result.results = [item]
-          counts.unchanged = 1
         } else if (missing.startsWith('drift.')) {
-          const drift: Record<string, unknown> = { key: 'posts:read', kind: 'ABSENT_DECLARATION', source: 'CODE' }
+          const drift: Record<string, unknown> = { key: 'users:read', kind: 'ABSENT_DECLARATION', source: 'CODE' }
           delete drift[missing.slice('drift.'.length)]
           result.drift = [drift]
           counts.drift = 1
@@ -149,13 +152,13 @@ describe('permission manifest synchronization', () => {
 
   it.each(sharedFixture.responseReject)('rejects shared response vector %s', async (name) => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 }))
-      .mockImplementationOnce((_url: string, init: RequestInit) => {
+      .mockResolvedValueOnce(ticket())
+      .mockImplementationOnce(async (_url: string, init: RequestInit) => {
         if (name === 'malformed-json') return Promise.resolve(new Response('{', { status: 200 }))
         if (name === 'missing-required-field') return Promise.resolve(new Response('{}', { status: 200 }))
-        const request = JSON.parse(String(init.body)) as Record<string, unknown>
-        const result = { mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [] as unknown[], drift: [], counts: { created: 0, updated: 0, unchanged: 0, resurrected: 0, conflict: 0, drift: 0 } }
-        if (name === 'unknown-result-enum') { result.results = [{ key: 'posts:read', operation: 'UNKNOWN', reason: 'DECLARATION_ACCEPTED' }] }
+        const request = await new Response(init.body).json() as Record<string, unknown>
+        const result = { mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [{ key: 'posts:read', operation: 'UNCHANGED', reason: 'DECLARATION_ACCEPTED' }], drift: [], counts: { created: 0, updated: 0, unchanged: 1, resurrected: 0, conflict: 0, drift: 0 } }
+        if (name === 'unknown-result-enum') result.results[0].operation = 'UNKNOWN'
         if (name === 'wrong-counts') result.counts.created = 1
         if (name === 'duplicate-json-member-where-supported') return Promise.resolve(new Response(JSON.stringify(result).replace('{"mode":"validate"', '{"mode":"validate","mode":"invalid"'), { status: 200 }))
         if (!['unknown-result-enum', 'wrong-counts'].includes(name)) throw new Error(`unknown shared responseReject vector ${name}`)
@@ -203,16 +206,6 @@ describe('permission manifest synchronization', () => {
     await expect(runPermissionManifestStartup(client, nullManifest, { mode: 'DEVELOPMENT_STARTUP' })).rejects.toThrow('failurePolicy')
   })
 
-  it('requires and emits a redacted CONTINUE event', async () => {
-    const error = new PermissionManifestError('sdk-owned message', 503, 'UNAVAILABLE', { secret: 'must-not-flow' })
-    const client = { upsert: vi.fn().mockRejectedValue(error) } as unknown as PermissionManifestClient
-    await expect(runPermissionManifestStartup(client, nullManifest, { mode: 'DEVELOPMENT_STARTUP', failurePolicy: 'CONTINUE', idempotencyKey: 'continue-key' })).rejects.toThrow('onContinueError')
-    const events: unknown[] = []
-    await expect(runPermissionManifestStartup(client, nullManifest, { mode: 'DEVELOPMENT_STARTUP', failurePolicy: 'CONTINUE', idempotencyKey: 'continue-key', onContinueError: event => events.push(event) })).resolves.toEqual({ networkAttempted: true, continued: true, result: null })
-    expect(events).toEqual([{ mode: 'DEVELOPMENT_STARTUP', outcome: 'CONTINUED', status: 503, code: 'UNAVAILABLE' }])
-    expect(JSON.stringify(events)).not.toContain('must-not-flow')
-  })
-
   it('maps typed errors and accepts only bounded numeric Retry-After', () => {
     const valid = PermissionManifestError.fromResponse(429, { status: 429, error: 'RATE_LIMITED', message: 'limited', timestamp: '2026-07-16T00:00:00Z', correlationId: 'c' }, '12')
     expect(valid.retryAfterSeconds).toBe(12)
@@ -224,11 +217,11 @@ describe('permission manifest synchronization', () => {
 
   it.each(sharedFixture.retry.statuses)('retries shared retry status %s', async (status) => {
     let calls = 0
-    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       calls += 1
-      if (calls === 1) return Promise.resolve(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 }))
+      if (calls === 1) return Promise.resolve(ticket())
       if (calls === 2) return Promise.resolve(new Response('{}', { status }))
-      const request = JSON.parse(String(init.body)) as Record<string, unknown>
+      const request = await new Response(init.body).json() as Record<string, unknown>
       return Promise.resolve(new Response(JSON.stringify({ mode: request.mode, manifestId: request.manifestId, revision: request.revision, fingerprint: request.fingerprint, applied: false, results: [], drift: [], counts: { created: 0, updated: 0, unchanged: 0, resurrected: 0, conflict: 0, drift: 0 } }), { status: 200 }))
     }))
     const client = new PermissionManifestClient({ issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret', maxRetryDelayMs: 1 })
@@ -239,12 +232,186 @@ describe('permission manifest synchronization', () => {
 
   it.each(sharedFixture.retry.terminalStatuses)('does not retry shared terminal status %s', async (status) => {
     const body = { status, error: 'TERMINAL', message: 'terminal', timestamp: '2026-07-17T00:00:00Z' }
-    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'safe', token_type: 'Bearer', expires_in: 60, scope: 'permissions:sync' }), { status: 200 })).mockResolvedValueOnce(new Response(JSON.stringify(body), { status }))
+    const fetchMock = vi.fn().mockResolvedValueOnce(ticket()).mockResolvedValueOnce(new Response(JSON.stringify(body), { status }))
     vi.stubGlobal('fetch', fetchMock)
     const client = new PermissionManifestClient({ issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test', clientId: 'id', clientSecret: 'secret' })
     await expect(client.validate(nullManifest)).rejects.toMatchObject({ status })
     expect(fetchMock).toHaveBeenCalledTimes(2)
     vi.unstubAllGlobals()
+  })
+})
+
+describe('permission manifest command boundaries', () => {
+  const config = {
+    issuerEndpoint: 'https://issuer.test', portalApiEndpoint: 'https://portal.test',
+    clientId: 'id', clientSecret: 'secret', maxRetries: 0,
+  }
+  const key = 'posts:read'
+  const item = { key, operation: 'UNCHANGED', reason: 'DECLARATION_ACCEPTED' }
+
+  function reply(results = [item], drift: { key: string; kind: string; source: string }[] = []) {
+    return async (_url: string, init: RequestInit) => {
+      const { mode, manifestId, revision, fingerprint } = await new Response(init.body).json()
+      const conflict = results.filter(row => row.operation === 'CONFLICT').length
+      const counts = { created: 0, updated: 0, unchanged: results.length - conflict, resurrected: 0, conflict, drift: drift.length }
+      return Response.json({ mode, manifestId, revision, fingerprint, applied: mode === 'upsert', results, drift, counts })
+    }
+  }
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it.each([[], [{ ...item, key: 'other:read' }], [item, { ...item, key: 'z:read' }]].map(results => ({ results })))(
+    'rejects a self-consistent result with different keys $results', async ({ results }) => {
+      const fetch = vi.fn().mockResolvedValueOnce(ticket()).mockImplementationOnce(reply(results))
+      vi.stubGlobal('fetch', fetch)
+      await expect(new PermissionManifestClient(config).validate(nullManifest)).rejects.toMatchObject({ code: 'INVALID_MANIFEST_RESPONSE' })
+      expect(fetch).toHaveBeenCalledTimes(2)
+    })
+
+  const collision = { key, operation: 'CONFLICT', reason: 'CODE_PROVENANCE_MISSING' }
+  const matching = { key, kind: collision.reason, source: 'CODE' }
+  const absent = { key: 'users:read', kind: 'ABSENT_DECLARATION', source: 'CODE' }
+
+  it.each([
+    { name: 'applied conflict', row: collision, drift: [matching], write: true },
+    { name: 'missing drift', row: collision, drift: [] },
+    { name: 'wrong key', row: collision, drift: [{ ...matching, key: absent.key }] },
+    { name: 'wrong reason', row: collision, drift: [{ ...matching, kind: 'CODE_OWNER_COLLISION' }] },
+    { name: 'wrong source', row: collision, drift: [{ ...matching, source: 'MANUAL' }] },
+    { name: 'accepted conflict', row: { ...collision, reason: item.reason }, drift: [matching] },
+    { name: 'unchanged collision', row: { ...item, reason: collision.reason }, drift: [] },
+    { name: 'declared absence', row: item, drift: [{ ...absent, key }] },
+    { name: 'manual absence', row: item, drift: [{ ...absent, source: 'MANUAL' }] },
+    { name: 'unmatched collision', row: item, drift: [{ ...matching, key: absent.key }] },
+  ])('rejects $name despite matching counts and recovers on explicit retry', async scenario => {
+    const observer = vi.fn()
+    const fetch = vi.fn().mockResolvedValueOnce(ticket()).mockImplementationOnce(reply([scenario.row], scenario.drift)).mockImplementation(reply())
+    vi.stubGlobal('fetch', fetch)
+    const client = new PermissionManifestClient({ ...config, maxRetries: 2, observer })
+    const run = () => 'write' in scenario ? client.upsert(nullManifest, 'manifest-key') : client.validate(nullManifest)
+    await expect(run()).rejects.toMatchObject({ code: 'INVALID_MANIFEST_RESPONSE' })
+    expect(observer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'ERROR' }))
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await expect(run()).resolves.toMatchObject({ results: [item] })
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    ['CODE_PROVENANCE_MISSING', 'CODE'], ['CODE_OWNER_COLLISION', 'CODE'], ['MANUAL_COLLISION', 'MANUAL'],
+  ])('retains %s and independent drift despite a throwing observer', async (kind, source) => {
+    const results = [{ key, operation: 'CONFLICT', reason: kind }]
+    const drift = [{ key, kind, source }, absent]
+    const observer = vi.fn(() => { throw new Error('observer failed') })
+    const fetch = vi.fn().mockResolvedValueOnce(ticket()).mockImplementationOnce(reply(results, drift))
+    vi.stubGlobal('fetch', fetch)
+    await expect(new PermissionManifestClient({ ...config, observer }).validate(nullManifest)).resolves.toMatchObject({ results, drift })
+    expect(observer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'validate', outcome: 'SUCCESS', status: 200 }))
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows only independent CODE absences for an empty declaration set', async () => {
+    const empty = { ...nullManifest, permissions: [] }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(ticket())
+      .mockImplementationOnce(reply([], [matching])).mockImplementationOnce(reply([], [absent])))
+    const client = new PermissionManifestClient(config)
+    await expect(client.validate(empty)).rejects.toMatchObject({ code: 'INVALID_MANIFEST_RESPONSE' })
+    await expect(client.upsert(empty, 'empty-key')).resolves.toMatchObject({ applied: true, results: [], drift: [absent] })
+  })
+
+  const development = { mode: 'DEVELOPMENT_STARTUP', failurePolicy: 'CONTINUE', idempotencyKey: 'continue-key' } as const
+
+  it('counts only sends per startup when overlapping cancellations have the same cause', async () => {
+    const observer = vi.fn()
+    const onContinueError = vi.fn()
+    const client = new PermissionManifestClient({ ...config, observer })
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockResolvedValueOnce(ticket()).mockImplementation(reply())
+    vi.stubGlobal('fetch', fetch)
+    const start = (signal?: AbortSignal) => runPermissionManifestStartup(client, nullManifest, { ...development, onContinueError, signal })
+    const sent = start(controller.signal)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+    await expect(start(AbortSignal.abort(reason))).resolves.toMatchObject({ networkAttempted: false, continued: true })
+    controller.abort(reason)
+    await expect(sent).resolves.toMatchObject({ networkAttempted: true, continued: true })
+    await expect(start()).resolves.toMatchObject({ networkAttempted: true, continued: false })
+    await expect(start(AbortSignal.abort(reason))).resolves.toMatchObject({ networkAttempted: false, continued: true })
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(observer).toHaveBeenCalledTimes(4)
+    expect(onContinueError).toHaveBeenCalledTimes(3)
+  })
+
+  it('distinguishes local rejection from a synchronous fetch error before any HTTP receipt', async () => {
+    const fetch = vi.fn(() => { throw new TypeError('transport') })
+    vi.stubGlobal('fetch', fetch)
+    const client = new PermissionManifestClient(config)
+    const onContinueError = vi.fn()
+    const options = { ...development, onContinueError }
+    await expect(runPermissionManifestStartup(client, nullManifest, development)).rejects.toThrow('onContinueError')
+    const local = { networkAttempted: false, continued: true, result: null }
+    await expect(runPermissionManifestStartup(client, { ...nullManifest, manifestId: '' }, options)).resolves.toEqual(local)
+    await expect(runPermissionManifestStartup(client, nullManifest, { ...options, idempotencyKey: 'x' })).resolves.toEqual(local)
+    expect(fetch).not.toHaveBeenCalled()
+    await expect(runPermissionManifestStartup(client, nullManifest, options)).resolves.toEqual({ ...local, networkAttempted: true })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(onContinueError).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    ['CODE_PROVENANCE_MISSING', 'CODE_PROVENANCE_MISSING'], ['IDEMPOTENCY_KEY_REUSED', 'IDEMPOTENCY_KEY_REUSED'],
+    ['private diagnostic', 'INVALID_ERROR_RESPONSE'], ['PRIVATE_MARKER', 'INVALID_ERROR_RESPONSE'],
+  ])('redacts the CONTINUE event for %s while preserving the original FAIL_FAST error', async (error, code) => {
+    const onContinueError = vi.fn()
+    const denied = () => Response.json({ status: 409, error, message: 'private', timestamp: '2026-12-30T23:00:00Z' }, { status: 409 })
+    const fetch = vi.fn().mockResolvedValueOnce(ticket()).mockImplementationOnce(denied).mockImplementationOnce(denied).mockImplementation(reply())
+    vi.stubGlobal('fetch', fetch)
+    const client = new PermissionManifestClient(config)
+    const options = { ...development, onContinueError }
+    await expect(runPermissionManifestStartup(client, nullManifest, options)).resolves.toEqual({ networkAttempted: true, continued: true, result: null })
+    await expect(runPermissionManifestStartup(client, nullManifest, { ...options, failurePolicy: 'FAIL_FAST' })).rejects.toMatchObject({ status: 409, code: error })
+    await expect(runPermissionManifestStartup(client, nullManifest, options)).resolves.toMatchObject({ continued: false, result: { applied: true } })
+    expect(onContinueError).toHaveBeenCalledExactlyOnceWith({ mode: development.mode, outcome: 'CONTINUED', status: 409, code })
+    expect(fetch).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['error', 'error_uri', 'error_description'])('rejects even a null %s on issuance and recovers with a new ticket', async field => {
+    const invalid = ticket({ [field]: null })
+    invalid.headers.set('Retry-After', '12')
+    const fetch = vi.fn().mockResolvedValueOnce(invalid).mockResolvedValueOnce(ticket({ extension: true })).mockImplementation(reply())
+    vi.stubGlobal('fetch', fetch)
+    const client = new PermissionManifestClient(config)
+    await expect(client.validate(nullManifest)).rejects.toMatchObject({ code: 'INVALID_TOKEN_RESPONSE', status: 200, retryAfterSeconds: 12, details: undefined })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await expect(client.validate(nullManifest)).resolves.toMatchObject({ results: [item] })
+    expect(fetch.mock.calls.map(call => call[0])).toEqual(['https://issuer.test/oauth2/token', 'https://issuer.test/oauth2/token', 'https://portal.test/open/v1/permission-manifests:sync'])
+  })
+
+  it('aborts a stalled submission body and isolates a rejected notification', async () => {
+    const observer = vi.fn().mockRejectedValue(new Error('observer failed'))
+    const fetch = vi.fn().mockResolvedValueOnce(ticket()).mockResolvedValueOnce(new Response(new ReadableStream()))
+    vi.stubGlobal('fetch', fetch)
+    const client = new PermissionManifestClient({ ...config, timeoutMs: 100, observer })
+    await expect(client.upsert(nullManifest, 'deadline-key')).rejects.toMatchObject({ code: 'COMMAND_TIMEOUT', status: 0 })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1][1].signal.aborted).toBe(true)
+    expect(observer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'upsert', outcome: 'ERROR', status: 0 }))
+  })
+
+  it('preserves the caller cancellation when an observer throws and never reuses a cancelled issuance', async () => {
+    const controller = new AbortController()
+    const reason = new Error('stop')
+    const observer = vi.fn(() => { throw new Error('observer failed') })
+    const fetch = vi.fn().mockImplementationOnce(() => {
+      controller.abort(reason)
+      return ticket()
+    }).mockResolvedValueOnce(ticket()).mockImplementation(reply())
+    vi.stubGlobal('fetch', fetch)
+    const client = new PermissionManifestClient({ ...config, observer })
+    await expect(client.validate(nullManifest, { signal: controller.signal })).rejects.toBe(reason)
+    expect(observer).toHaveBeenCalledTimes(1)
+    await expect(client.validate(nullManifest)).resolves.toMatchObject({ results: [item] })
+    expect(fetch.mock.calls[1][0]).toBe('https://issuer.test/oauth2/token')
   })
 })
 
